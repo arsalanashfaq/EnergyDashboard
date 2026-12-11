@@ -1,0 +1,12 @@
+# Local runtime data — never commit (config.json holds the PVS6 serial,
+# from which the local API password is derived, plus Sense/SMTP credentials)
+config.json
+history.jsonl
+alerts.jsonl
+collector.log
+sense_state.json
+sense_audit.json
+forecast_history.json
+*.log
+__pycache__/
+.DS_Store

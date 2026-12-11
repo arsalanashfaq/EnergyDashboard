@@ -1,0 +1,6 @@
+# The dashboard server itself is Python 3 standard library only.
+# The packages below are optional and only needed for the Sense monitor
+# integration (live stream mode uses the websocket + msgpack packages).
+sense_energy
+websocket-client
+msgpack

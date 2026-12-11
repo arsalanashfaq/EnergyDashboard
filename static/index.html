@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Energy Dashboard</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+</head>
+<body class="pz">
+<header>
+  <h1>Energy Dashboard</h1>
+  <nav id="tabs">
+    <button data-view="overview" class="tab active">Overview</button>
+    <button data-view="live" class="tab">Live</button>
+    <button data-view="history" class="tab">History</button>
+    <button data-view="devices" class="tab">Devices</button>
+    <button data-view="sense" class="tab">Sense</button>
+    <button data-view="forecast" class="tab">Forecast</button>
+    <button data-view="alerts" class="tab">Alerts <span id="alertBadge" class="badge hidden">0</span></button>
+    <button data-view="settings" class="tab">Settings</button>
+  </nav>
+  <div class="headright">
+    <div class="headlive" title="Live values from the latest poll">
+      <span class="hl">☀️ <span id="hdPv">—</span> <small>production</small></span>
+      <span class="hl">🏠 <span id="hdHome">—</span> <small>consumption</small></span>
+      <span class="hl clock" id="hdClock">—</span>
+    </div>
+    <span id="gwPill" class="pill off">Gateway: —</span>
+    <span id="sensePill" class="pill off">Sense: —</span>
+    <button id="themeBtn" class="secondary" title="Toggle light/dark">🌗</button>
+  </div>
+</header>
+
+<div id="banners"></div>
+
+<div id="todayStrip" class="todaystrip">
+  <div class="ts"><span class="ts-ic">☀️</span><div><b id="tsProd">—</b><small>produced today</small></div></div>
+  <div class="ts"><span class="ts-ic">🏠</span><div><b id="tsCons">—</b><small>consumed today</small></div></div>
+  <div class="ts"><span class="ts-ic">🔌</span><div><b id="tsGrid">—</b><small>grid in · out today</small></div></div>
+  <div class="ts"><span class="ts-ic">📈</span><div><b id="tsPeak">—</b><small>peak solar today</small></div></div>
+  <div class="ts"><span class="ts-ic">🛡️</span><div><b id="tsSelf">—</b><small>self-powered today</small></div></div>
+  <div class="ts"><span class="ts-ic">💰</span><div><b id="tsSave">—</b><small>est. value of today's solar</small></div></div>
+</div>
+
+<section id="setupCard" class="card hidden">
+  <h2>Welcome — connect your PVS6</h2>
+  <p>This website runs on your Mac and talks directly to your PVS6 on your home network. Your serial is stored only in a local config file on this Mac and is used solely to log in to your own PVS6 (user <code>ssm_owner</code>).</p>
+  <label>PVS6 IP address <input id="setupHost" type="text" placeholder="e.g. 192.168.1.50"></label>
+  <label>PVS6 serial number <input id="setupSerial" type="text" placeholder="PVS serial"></label>
+  <button id="setupSave">Save &amp; connect</button>
+  <button id="setupTest" class="secondary">Test gateway connection</button>
+  <p id="setupMsg" class="msg"></p>
+</section>
+
+<main>
+  <!-- OVERVIEW -->
+  <section class="view" id="view-overview">
+    <div class="fusion" id="fusionCard">
+      <div class="fusion-glow g1"></div><div class="fusion-glow g2"></div>
+      <div class="fusion-top">
+      <div>
+        <h2>Your solar, live</h2>
+        <p class="hero-sub" id="heroSub">Connecting to your PVS6…</p>
+        <div class="hero-pv"><span id="heroPv">—</span> <small>solar right now</small></div>
+        <p class="fusion-hint">Hover the flow nodes below — solar, home, grid — for the details behind each one.</p>
+      </div>
+      <div class="hero-right">
+        <div class="gauge" id="gauge"><div class="gauge-in"><div id="gaugeVal">—</div><div class="gauge-cap">of capacity</div></div></div>
+        <p class="hero-cap">Producing vs your system size<br><span id="heroToday">solar share of your home's current load</span></p>
+      </div>
+      </div>
+      <div class="fusion-body">
+      <div class="fusion-flowwrap">
+      <svg class="flowSvg fusionSvg" viewBox="0 0 660 210" role="img" aria-label="Live energy flow between solar, home, and grid">
+        <defs>
+          <linearGradient id="fgSolar" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fbbf24"/><stop offset="1" stop-color="#f97316"/></linearGradient>
+          <linearGradient id="fgHome" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#2563eb"/></linearGradient>
+          <linearGradient id="fgGrid" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c084fc"/><stop offset="1" stop-color="#7c3aed"/></linearGradient>
+        </defs>
+        <path class="flow-line solar-line" d="M168,105 H274" fill="none"/>
+        <path class="flow-line grid-line" d="M386,105 H490" fill="none"/>
+        <g class="fnode" data-node="solar">
+          <circle cx="120" cy="105" r="60" fill="transparent"/>
+          <circle cx="120" cy="105" r="53" fill="url(#fgSolar)" opacity=".16"/>
+          <circle class="node-ring" cx="120" cy="105" r="44" fill="rgba(8,12,24,.55)" stroke="url(#fgSolar)" stroke-width="2.5"/>
+          <g stroke="#fcd34d" stroke-width="2.4" stroke-linecap="round">
+            <line x1="120" y1="73" x2="120" y2="78"/><line x1="120" y1="100" x2="120" y2="105"/>
+            <line x1="104" y1="89" x2="109" y2="89"/><line x1="131" y1="89" x2="136" y2="89"/>
+            <line x1="109" y1="78" x2="112" y2="81"/><line x1="128" y1="97" x2="131" y2="100"/>
+            <line x1="131" y1="78" x2="128" y2="81"/><line x1="112" y1="97" x2="109" y2="100"/>
+          </g>
+          <circle cx="120" cy="89" r="8" fill="#fbbf24"/>
+          <text x="120" y="133" class="fnode-val fv-solar">—</text>
+          <text x="120" y="178" class="fnode-lab">SOLAR</text>
+          <text x="120" y="194" class="fnode-src">PVS6</text>
+        </g>
+        <g class="fnode" data-node="home">
+          <circle cx="330" cy="105" r="66" fill="transparent"/>
+          <circle cx="330" cy="105" r="59" fill="url(#fgHome)" opacity=".16"/>
+          <circle class="node-ring" cx="330" cy="105" r="50" fill="rgba(8,12,24,.55)" stroke="url(#fgHome)" stroke-width="2.5"/>
+          <polygon points="335,68 315,96 327,96 321,114 347,84 334,84" fill="url(#fgHome)"/>
+          <text x="330" y="140" class="fnode-val fv-home">—</text>
+          <text x="330" y="178" class="fnode-lab">HOME</text>
+          <text x="330" y="194" class="fnode-src" id="fHomeSrc">—</text>
+        </g>
+        <g class="fnode" data-node="grid">
+          <circle cx="540" cy="105" r="60" fill="transparent"/>
+          <circle cx="540" cy="105" r="53" fill="url(#fgGrid)" opacity=".16"/>
+          <circle class="node-ring" cx="540" cy="105" r="44" fill="rgba(8,12,24,.55)" stroke="url(#fgGrid)" stroke-width="2.5"/>
+          <path d="M540,72 L530,102 M540,72 L550,102 M540,72 V102 M528,83 H552 M531,93 H549" stroke="#c4b5fd" stroke-width="2.2" fill="none" stroke-linecap="round"/>
+          <text x="540" y="133" class="fnode-val fv-grid">—</text>
+          <text x="540" y="178" class="fnode-lab">GRID</text>
+          <text x="540" y="194" class="fnode-src" id="fGridSrc">—</text>
+        </g>
+      </svg>
+      <p class="note flowNote">Dots flow while power is moving.</p>
+      </div>
+      <aside class="fusion-rail" id="fusionRail">
+        <div class="rail-kicker" id="railKicker">SYSTEM AT A GLANCE</div>
+        <div class="rail-title" id="railTitle">All systems reporting</div>
+        <div class="rail-rows" id="railRows"><div class="rail-row"><span>Waiting for data…</span><b></b></div></div>
+        <div class="rail-foot">Hover a node to inspect it. This panel follows your mouse.</div>
+      </aside>
+      </div>
+      <div class="fc-strip hidden" id="fcStrip">
+        <div class="fc-cell"><span class="fc-lab">Forecast today</span><span class="fc-val" id="fsToday">—</span><span class="fc-sub" id="fsTodaySub">—</span><div class="fc-bar"><span id="fsBar" style="width:0%"></span></div></div>
+        <div class="fc-cell"><span class="fc-lab">Expected now</span><span class="fc-val" id="fsNow">—</span><span class="fc-sub" id="fsNowSub">—</span></div>
+        <div class="fc-cell"><span class="fc-lab">Tomorrow</span><span class="fc-val" id="fsTmrw">—</span><span class="fc-sub" id="fsTmrwSub">—</span></div>
+        <button class="secondary fc-go" id="ovFcGo">Full forecast →</button>
+        <div id="fsNote"></div>
+      </div>
+    </div>
+    <div class="cards">
+      <div class="card big"><div class="label">Lifetime energy</div><div id="ovLifetime" class="value small">—</div><div class="sub">total generated since install</div></div>
+      <div class="card big"><div class="label">Panels right now</div><div id="ovPanels" class="value small">—</div><div id="ovPanelsSub" class="sub">—</div></div>
+      <div class="card big"><div class="label">Gateway</div><div id="ovGwCard" class="value small">—</div><div id="ovGwSub" class="sub">—</div></div>
+    </div>
+    <div class="card">
+      <div class="row">
+        <h2 id="ovChartTitle" style="margin:0">Today — production vs consumption</h2>
+        <div class="seg" id="ovSeg">
+          <button data-dur="day" class="active">Day</button>
+          <button data-dur="hour">Hour</button>
+          <button data-dur="minute">Minute</button>
+        </div>
+      </div>
+      <canvas id="ovChart" width="900" height="220"></canvas>
+    </div>
+  </section>
+
+  <!-- LIVE -->
+  <section class="view hidden" id="view-live">
+    <div class="cards">
+      <div class="card big"><div class="label">Solar now</div><div id="lvPv" class="value">—</div><div id="lvPvLife" class="sub">—</div></div>
+      <div class="card big"><div class="label">Home now</div><div id="lvHome" class="value">—</div><div id="lvHomeLife" class="sub">—</div></div>
+      <div class="card big"><div class="label">Grid now</div><div id="lvGrid" class="value">—</div><div id="lvGridLife" class="sub">—</div></div>
+      <div class="card big"><div class="label">Gateway</div><div id="lvGw" class="value small">—</div><div id="lvGwSub" class="sub">—</div></div>
+    </div>
+    <div class="card">
+      <h2>Panels right now (<span id="lvPanelCount">0</span>)</h2>
+      <div id="lvPanels" class="grid"></div>
+      <p class="note">Panels show error / 0 W at night — the AC modules sleep when dark.</p>
+      <button id="refreshBtn">⟳ Force data refresh</button>
+      <button id="testBtn" class="secondary">Gateway connectivity test</button>
+      <span id="liveMsg" class="msg"></span>
+    </div>
+  </section>
+
+  <!-- HISTORY -->
+  <section class="view hidden" id="view-history">
+    <div class="card">
+      <div class="row">
+        <div class="seg" id="periodSeg">
+          <button data-period="day" class="active">Day</button>
+          <button data-period="week">Week</button>
+          <button data-period="month">Month</button>
+          <button data-period="year">Year</button>
+        </div>
+        <button id="csvBtn" class="secondary">⬇ CSV export</button>
+      </div>
+      <div class="cards mini">
+        <div class="card big"><div class="label">Generated</div><div id="hGen" class="value small">—</div></div>
+        <div class="card big"><div class="label">Consumed</div><div id="hCons" class="value small">—</div></div>
+        <div class="card big"><div class="label">Grid import / export</div><div id="hGrid" class="value small">—</div></div>
+        <div class="card big"><div class="label">Peak production</div><div id="hPeak" class="value small">—</div><div id="hPeakTs" class="sub">—</div></div>
+      </div>
+      <div class="row">
+        <h2 style="margin:0">Production vs consumption</h2>
+        <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap">
+          <label class="check" style="margin:0"><input type="checkbox" id="hShowProd" checked> <span style="color:#e8a020;font-weight:600">Production</span></label>
+          <label class="check" style="margin:0"><input type="checkbox" id="hShowCons" checked> <span style="color:#3a7bd5;font-weight:600">Consumption</span></label>
+        </div>
+      </div>
+      <canvas id="hVsChart" width="900" height="200"></canvas>
+      <h2>Daily production totals</h2>
+      <div id="dailyTable" class="tablewrap"></div>
+    </div>
+  </section>
+
+  <!-- DEVICES -->
+  <section class="view hidden" id="view-devices">
+    <div class="card">
+      <h2>Gateway / supervisor</h2>
+      <div id="supInfo" class="sub">—</div>
+      <h2 style="margin-top:16px">Inverters (<span id="devCount">0</span>)</h2>
+      <div id="devWarn" class="msg"></div>
+      <div id="devices" class="grid wide"></div>
+    </div>
+  </section>
+
+  <!-- SENSE -->
+  <section class="view hidden" id="view-sense">
+    <div class="cards">
+      <div class="card big"><div class="label">Sense status</div><div id="snStatus" class="value small">—</div><div id="snUpdated" class="sub">—</div></div>
+      <div class="card big"><div class="label">Home now (Sense)</div><div id="snHome" class="value">—</div><div id="snHomeSub" class="sub">—</div></div>
+      <div class="card big"><div class="label">Sense solar</div><div id="snSolar" class="value">—</div><div class="sub">Sense's own solar reading, if it has solar CTs</div></div>
+      <div class="card big"><div class="label">Today's peak (Sense)</div><div id="snPeak" class="value">—</div><div id="snPeakSub" class="sub">—</div></div>
+      <div class="card big"><div class="label">Always On</div><div id="snAlways" class="value">—</div><div id="snAlwaysSub" class="sub">Sense's Always On category</div></div>
+      <div class="card big"><div class="label">Power quality</div><div id="snPq" class="value small">—</div><div class="sub">line voltage · frequency, from Sense</div></div>
+    </div>
+    <div class="card">
+      <h2>Running right now</h2>
+      <div id="snRunning" class="grid wide"></div>
+      <p class="note" id="snRemainder"></p>
+    </div>
+    <div class="card">
+      <h2>Not running</h2>
+      <div id="snIdle" class="sub">—</div>
+    </div>
+    <div class="card">
+      <h2>Appliance costs (Sense)</h2>
+      <div id="snCosts" class="tablewrap"></div>
+      <p class="note">Energy by appliance for each period, from Sense trends. Month cost uses your $/kWh rate from Settings → Billing &amp; costs. “Other” and “Always On” are Sense's own categories for loads it hasn't identified individually.</p>
+      <button id="snCsv" class="secondary">Download Sense appliances CSV</button>
+    </div>
+    <div class="card" id="auditCard">
+      <div class="row">
+        <h2 style="margin:0">Sense audit — what Sense thinks you have vs what it probably is</h2>
+        <button id="auRefresh" class="secondary">↻ Refresh audit</button>
+      </div>
+      <p class="note">Sense's API is read-only — nothing can rename, merge or retrain a device from here. This audit reviews Sense's detections, guesses each one from its draw signature, flags generic names, ghosts and likely split devices, and saves <b>your</b> corrected labels in this dashboard only. The checklist at the bottom is the exact set of fixes to apply in the Sense app, where those controls actually live.</p>
+      <div id="auSummary" class="au-summary"><p class="sub">Loading audit…</p></div>
+      <div id="auTable" class="tablewrap"></div>
+      <h2 style="margin-top:18px">Fix-it checklist (for the Sense app)</h2>
+      <div id="auChecklist"><p class="sub">—</p></div>
+      <h2 style="margin-top:18px">Live ID test — identify a mystery load yourself</h2>
+      <p class="note">Works best when the house is quiet. Start the test, wait for the baseline, then turn <b>one</b> appliance on, wait ~15 seconds, turn it off. The step change in watts is that appliance's real signature — far more reliable than Sense's guess. Log entries appear below; use them to name the matching generic device above.</p>
+      <div class="row" style="justify-content:flex-start">
+        <button id="auLiveBtn" class="secondary">▶ Start live ID test</button>
+        <span id="auLiveStatus" class="sub">Not running.</span>
+      </div>
+      <div id="auLiveLog" class="au-log"></div>
+    </div>
+    <div class="card">
+      <h2>Billing cycle (Sense + your rate)</h2>
+      <div id="snBill"></div>
+    </div>
+    <div class="card">
+      <h2>Grid accounting (Sense)</h2>
+      <div id="snGrid" class="tablewrap"></div>
+      <p class="note" id="snCross"></p>
+    </div>
+    <div class="card">
+      <h2>Today by hour (Sense)</h2>
+      <div id="snHourly"></div>
+      <p class="note">Built from this dashboard's own live Sense samples, so it fills in from when the dashboard is running. Hover a bar for the hour's top appliances.</p>
+    </div>
+    <div class="card">
+      <h2>Power quality log</h2>
+      <div id="snPqLog"></div>
+    </div>
+  </section>
+
+  <!-- FORECAST -->
+  <section class="view hidden" id="view-forecast">
+    <div class="cards">
+      <div class="card big"><div class="label">Expected today</div><div id="fcToday" class="value">—</div><div id="fcTodaySub" class="sub">—</div></div>
+      <div class="card big"><div class="label">Expected tomorrow</div><div id="fcTmrw" class="value">—</div><div id="fcTmrwSub" class="sub">—</div></div>
+      <div class="card big"><div class="label">Expected right now</div><div id="fcNow" class="value">—</div><div id="fcNowSub" class="sub">—</div></div>
+      <div class="card big"><div class="label">Still to come today</div><div id="fcRemain" class="value">—</div><div class="sub">expected generation left today</div></div>
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-bottom:10px">
+      <div class="seg" id="fcSeg">
+        <button data-fcday="today" class="active">Today</button>
+        <button data-fcday="week">Week</button>
+        <button data-fcday="month">Month</button>
+      </div>
+    </div>
+    <div class="card" id="fcChartCard">
+      <div class="row">
+        <h2 id="fcChartTitle" style="margin:0">Forecast</h2>
+      </div>
+      <canvas id="fcChart" width="900" height="220"></canvas>
+      <p class="note" id="fcNote">Forecast by Forecast.Solar — the free solar forecast service also used by Home Assistant — for the ZIP, roof tilt and panel direction in Settings → Solar forecast. It's weather-based, so treat it as a good estimate, not a promise.</p>
+    </div>
+    <div class="card hidden" id="fcBarsCard">
+      <h2 id="fcBarsTitle">This week</h2>
+      <div id="fcBars"></div>
+      <p class="note" id="fcBarsNote"></p>
+    </div>
+    <div class="card">
+      <h2>Forecast vs actual — last 10 days</h2>
+      <canvas id="fvaChart" width="900" height="220"></canvas>
+      <p class="note" id="fvaNote">Loading…</p>
+    </div>
+    <div class="card" id="fcHoursCard">
+      <h2>Hour by hour</h2>
+      <div id="fcHours" class="tablewrap"></div>
+    </div>
+  </section>
+
+  <!-- ALERTS -->
+  <section class="view hidden" id="view-alerts">
+    <div class="card">
+      <h2>Active alerts</h2>
+      <div id="activeAlerts">—</div>
+      <h2 style="margin-top:16px">Recent alert history</h2>
+      <div id="alertHistory">—</div>
+      <h2 style="margin-top:16px">Notifications</h2>
+      <p class="sub">Rules and thresholds are configured in Settings. Alerts can be emailed and/or posted to a webhook (including a Home Assistant webhook URL).</p>
+      <button id="testWebhookBtn" class="secondary">Send test webhook</button>
+      <button id="testEmailBtn" class="secondary">Send test email</button>
+      <span id="alertTestMsg" class="msg"></span>
+    </div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section class="view hidden" id="view-settings">
+    <div class="row" style="justify-content:flex-end;margin-bottom:10px">
+      <button class="secondary" id="expandAll">Expand all</button>
+      <button class="secondary" id="collapseAll">Collapse all</button>
+    </div>
+    <div class="card">
+      <h2>Connection (admin)</h2>
+      <label>PVS6 IP address <input id="sHost" type="text"></label>
+      <label>PVS6 serial (leave blank to keep saved) <input id="sSerial" type="text" placeholder="••••••••"></label>
+      <label>Background poll interval (seconds) — only used when no dashboard is open <input id="sPoll" type="number" min="15" step="5"></label>
+      <p class="note" id="pollNote">While this dashboard is open, streaming pulls new readings every 15 seconds automatically.</p>
+      <label>Expected panels / inverters (0 = auto) <input id="sExpected" type="number" min="0"></label>
+      <label>System size (kW — blank = panel watts × expected panels) <input id="sCapacityKw" type="number" min="0" step="0.01"></label>
+      <label>Panel rating (watts per panel) <input id="sPanelW" type="number" min="0" step="1"></label>
+      <label>Data retention (days, 0 = keep forever) <input id="sRetention" type="number" min="0"></label>
+      <button id="sTest" class="secondary">Gateway connectivity test</button>
+      <span id="sTestMsg" class="msg"></span>
+    </div>
+    <div class="card">
+      <h2>Sense home monitor (optional)</h2>
+      <p class="note">Sense has no official API — this connects through Sense's cloud using the same unofficial API as Home Assistant (the <code>sense_energy</code> library). When enabled, Sense becomes the source for <b>Home usage</b> — its clamps sit on your mains — while solar and panels stay with the PVS6. Your Sense credentials stay in config.json on this Mac only. One-time setup: in Terminal run <code>pip3 install --user sense_energy</code>.</p>
+      <label class="check"><input id="nEnabled" type="checkbox"> Use Sense for home usage</label>
+      <label>Sense data mode
+        <select id="nMode">
+          <option value="stream">Live stream — updates every second</option>
+          <option value="poll">Polling — updates every ~30 seconds</option>
+        </select>
+      </label>
+      <label>Consumption source
+        <select id="nSource">
+          <option value="sense">Sense — falls back to the PVS6 if Sense disconnects</option>
+          <option value="pvs">PVS6 solar gateway</option>
+        </select>
+      </label>
+      <label>Sense account email <input id="nEmail" type="text" autocomplete="off"></label>
+      <label>Sense password (blank = keep saved) <input id="nPass" type="password" placeholder="••••••••"></label>
+      <label>MFA code (only if your Sense account uses two-factor — enter the current code, then test right away) <input id="nMfa" type="text" inputmode="numeric" placeholder="6-digit code"></label>
+      <button id="nTest" class="secondary">Test Sense connection</button>
+      <span id="nTestMsg" class="msg"></span>
+      <p class="note" id="senseStatus">Sense status: —</p>
+      <label class="check"><input id="nAlerts" type="checkbox"> Sense appliance alerts (appliance finished · running too long) — delivered like other alerts (banner/email/webhook)</label>
+      <label>Long-run alert after (hours of continuous running) <input id="nLongHours" type="number" step="0.5" min="0.5"></label>
+    </div>
+    <div class="card">
+      <h2>Billing &amp; costs</h2>
+      <p class="note">Used for appliance cost estimates and the billing-cycle projection in the Sense tab. Enter your own utility's per-kWh rate, the fixed charges on your bill, and the day of the month your billing cycle starts.</p>
+      <label>Electric rate ($/kWh) <input id="bRate" type="number" step="0.0001" min="0"></label>
+      <label>Fixed charges per bill ($) <input id="bFixed" type="number" step="0.01" min="0"></label>
+      <label>Billing cycle starts on day of month <input id="bCycleDay" type="number" min="1" max="28"></label>
+    </div>
+    <div class="card">
+      <h2>Solar forecast</h2>
+      <p class="note">Powers the Forecast tab: expected production from Forecast.Solar (free, no account needed) for your location, roof tilt and panel direction, using your system size from the Connection settings.</p>
+      <label>ZIP code <input id="fZip" type="text" inputmode="numeric" autocomplete="off" placeholder="5-digit ZIP"></label>
+      <label>Roof tilt (degrees — 0 = flat, 90 = wall) <input id="fTilt" type="number" min="0" max="90" step="1"></label>
+      <label>Panel direction (compass degrees — 90 = east, 180 = south, 270 = west) <input id="fAz" type="number" min="0" max="359" step="1"></label>
+    </div>
+    <div class="card">
+      <h2>Dashboard tabs</h2>
+      <p class="note">Drag the rows by their ⠿ handle (or use the move buttons) to arrange the tab bar — the change applies as soon as you save. The Sense tab only appears when Sense account information is saved above, and the Forecast tab only appears when a ZIP code is saved, regardless of their position here.</p>
+      <div id="tabOrderList"></div>
+    </div>
+    <div class="card">
+      <h2>Alert rules</h2>
+      <label>Gateway offline after (minutes) <input id="aOffline" type="number" min="1"></label>
+      <label class="check"><input id="aLowProdOn" type="checkbox"> Low production rule enabled</label>
+      <label>Low production threshold (kW) <input id="aLowProdKw" type="number" step="0.1" min="0"></label>
+      <label>Low production window start <input id="aLowProdStart" type="time"></label>
+      <label>Low production window end <input id="aLowProdEnd" type="time"></label>
+      <label class="check"><input id="aMissingOn" type="checkbox"> Missing inverters rule enabled</label>
+      <label class="check"><input id="aLowDailyOn" type="checkbox"> Low daily production rule enabled</label>
+      <label>Low daily threshold (kWh) <input id="aLowDailyKwh" type="number" step="0.5" min="0"></label>
+      <label>Low daily check after <input id="aLowDailyAfter" type="time"></label>
+      <label>Underperforming if lifetime below % of average (0.88 = 88%) <input id="aUnder" type="number" step="0.01" min="0.5" max="1"></label>
+    </div>
+    <div class="card">
+      <h2>Email alerts (SMTP)</h2>
+      <label>SMTP host <input id="eHost" type="text" placeholder="smtp.gmail.com"></label>
+      <label>SMTP port <input id="ePort" type="number"></label>
+      <label>Username <input id="eUser" type="text"></label>
+      <label>Password / app password (blank = keep saved) <input id="ePass" type="password" placeholder="••••••••"></label>
+      <label>From <input id="eFrom" type="text"></label>
+      <label>To <input id="eTo" type="text"></label>
+      <label class="check"><input id="eTls" type="checkbox"> Use STARTTLS</label>
+    </div>
+    <div class="card">
+      <h2>Webhook / Home Assistant</h2>
+      <label>Webhook URL (POSTed JSON on new alerts) <input id="wUrl" type="text" placeholder="https://…"></label>
+      <label>Home Assistant webhook URL <input id="wHa" type="text" placeholder="https://…/api/webhook/…"></label>
+    </div>
+    <div class="card">
+      <h2>Configuration export / import</h2>
+      <p class="sub">Export excludes the serial and email password. Paste an export here to import it (serial/password are kept unless included).</p>
+      <textarea id="cfgText" rows="6" spellcheck="false"></textarea>
+      <button id="cfgExport" class="secondary">Export config</button>
+      <button id="cfgImport" class="secondary">Import config</button>
+      <span id="cfgMsg" class="msg"></span>
+    </div>
+    <div class="card">
+      <h2>Data & diagnostics</h2>
+      <button id="rebuildBtn" class="secondary">Rebuild summaries from raw data</button>
+      <span id="rebuildMsg" class="msg"></span>
+      <h2 style="margin-top:18px">API health</h2>
+      <div id="healthBox" class="sub">—</div>
+      <h2 style="margin-top:18px">Collector logs</h2>
+      <div id="logsBox" class="logs">—</div>
+    </div>
+  </section>
+  <div id="saveBar" class="savebar hidden">
+    <button id="saveSettings">💾 Save settings</button>
+    <span id="saveMsg" class="msg"></span>
+  </div>
+  <div id="chartTip" class="chart-tip hidden"></div>
+  <div id="helpPop" class="helppop hidden" role="dialog" aria-label="Section help"></div>
+</main>
+<footer class="appfoot">Energy Dashboard <span id="footVer">—</span> · runs locally on your machine — your data never leaves it</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>
