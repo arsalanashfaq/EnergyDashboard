@@ -392,8 +392,8 @@ async function applyStatus(s) {
   }
   const pn = $("pollNote");
   if (pn) pn.textContent = s.stream_clients
-    ? "⚡ Streaming is active — new readings are pushed every ~15 seconds while this page is open. The interval above only applies when no dashboard is open."
-    : "While this dashboard is open, streaming pulls new readings every 15 seconds automatically. The interval above applies when no dashboard is open.";
+    ? "⚡ Streaming is active for Sense. PVS6 polling stays gentle: livedata at most every 15 minutes, device list hourly."
+    : "PVS6 polling stays gentle even while this dashboard is open: livedata at most every 15 minutes, device list hourly. Sense still streams live.";
   if (!L) return;
   // overview (each value is displayed once per view — see the fusion panel, header, and today strip)
   $("hdPv").textContent = fmtKw(L.pv_kw);
@@ -401,7 +401,9 @@ async function applyStatus(s) {
   $("heroPv").textContent = fmtKw(L.pv_kw);
   $("heroSub").textContent = s.connected
     ? (L.grid_dir === "exporting" ? "Your home is running on sunlight — and sending the extra to the grid." : L.grid_dir === "importing" ? "Solar is helping, and the grid is covering the rest." : "Solar and grid are in balance right now.")
-    : "Gateway is not answering right now — last known values shown.";
+    : (L.pv_source === "sense"
+      ? (L.home_source === "sense" ? "Gateway is not answering — solar and home readings are from Sense; panel data is last known." : "Gateway is not answering — solar reading is from Sense; panel data is last known.")
+      : "Gateway is not answering right now — last known values shown.");
   const capDenom = SYS_CAP_KW > 0 ? SYS_CAP_KW : Math.max(L.pv_kw || 0, 0.1);
   const pct = Math.max(0, Math.min(100, (L.pv_kw / capDenom) * 100));
   $("gauge").style.setProperty("--p", pct.toFixed(1));
@@ -409,10 +411,13 @@ async function applyStatus(s) {
   document.querySelectorAll(".fv-solar").forEach(e => e.textContent = fmtKw(L.pv_kw));
   document.querySelectorAll(".fv-home").forEach(e => e.textContent = fmtKw(L.home_kw));
   document.querySelectorAll(".fv-grid").forEach(e => e.textContent = fmtKw(Math.abs(L.grid_kw)));
+  const senseSrc = (s.sense && s.sense.stream_state) === "live" ? "SENSE · LIVE" : "SENSE";
+  const fss = $("fSolarSrc");
+  if (fss) fss.textContent = L.pv_source === "sense" ? senseSrc : "PVS6";
   const fhs = $("fHomeSrc");
-  if (fhs) fhs.textContent = L.home_source === "sense" ? ((s.sense && s.sense.stream_state) === "live" ? "SENSE · LIVE" : "SENSE") : "PVS6";
+  if (fhs) fhs.textContent = L.home_source === "sense" ? senseSrc : L.home_source === "unavailable" ? "—" : "PVS6";
   const fgs = $("fGridSrc");
-  if (fgs) fgs.textContent = L.home_source === "sense" ? "CALCULATED" : "PVS6 METER";
+  if (fgs) fgs.textContent = (L.home_source === "sense" || L.pv_source === "sense") ? "CALCULATED" : "PVS6 METER";
   document.querySelectorAll(".flowSvg").forEach(svg => {
     svg.classList.toggle("solar-on", L.pv_kw > 0.02);
     svg.classList.toggle("grid-on", Math.abs(L.grid_kw) > 0.02);
@@ -429,11 +434,11 @@ async function applyStatus(s) {
   const producing = (L.panels || []).filter(p => p.power_w > 5);
   const topPanel = (L.panels || []).slice().sort((a, b) => b.power_w - a.power_w)[0];
   $("ovPanels").textContent = `${producing.length} of ${(L.panels || []).length} producing`;
-  $("ovPanelsSub").textContent = topPanel && topPanel.power_w > 5 ? `top right now: Panel ${(L.panels.indexOf(topPanel) + 1)} · ${topPanel.power_w} W` : "panels wake with the sun";
+  $("ovPanelsSub").textContent = L.pv_source === "sense" ? "panel data last known from PVS6" : topPanel && topPanel.power_w > 5 ? `top right now: Panel ${(L.panels.indexOf(topPanel) + 1)} · ${topPanel.power_w} W` : "panels wake with the sun";
   $("ovGwCard").textContent = s.connected ? "Online" : "Offline";
   $("ovGwSub").textContent = `updated ${ago(s.last_success)} · ${s.last_latency_ms ?? "—"} ms · ${s.poll_count} polls`;
   // live view
-  $("lvPv").textContent = fmtKw(L.pv_kw); $("lvPvLife").textContent = fmtKwh(L.pv_lifetime_kwh) + " lifetime";
+  $("lvPv").textContent = fmtKw(L.pv_kw); $("lvPvLife").textContent = (L.pv_source === "sense" ? "via Sense fallback · " : "via PVS6 · ") + fmtKwh(L.pv_lifetime_kwh) + " lifetime";
   $("lvHome").textContent = fmtKw(L.home_kw);
   $("lvHomeLife").textContent = fmtKwh(L.home_lifetime_kwh) + " lifetime · " +
     (L.home_source === "sense" ? `via Sense (PVS6 reads ${fmtKw(L.pvs_home_kw)})` : "via PVS6");
@@ -579,6 +584,7 @@ function railData() {
       ["Last update", s.last_success ? new Date(s.last_success * 1000).toLocaleTimeString() : "—"],
       ["Active alerts", (s.alerts || []).length ? `${s.alerts.length} — ${(s.alerts[0] || {}).type || ""}` : "None"]]},
     solar: {k: "SOLAR — LIVE DETAIL", t: fmtKw(L.pv_kw) + " right now", rows: [
+      ["Measured by", L.pv_source === "sense" ? "Sense monitor (gateway fallback)" : "PVS6 gateway"],
       ["Capacity", SYS_CAP_KW > 0 ? (L.pv_kw / SYS_CAP_KW * 100).toFixed(1) + "% of " + SYS_CAP_KW + " kW" : "— (set system size in Settings)"],
       ["Produced today", fmtKwh(d.generated_kwh, 2)], ["Peak today", peakTxt],
       ["Panels reporting", SYS_EXPECTED > 0 ? `${(L.panels || []).length} of ${SYS_EXPECTED}` : `${(L.panels || []).length} reporting`],
@@ -1100,7 +1106,7 @@ const SECTION_HELP = {
     fields: [
       ["PVS6 IP address", "The gateway's address on your home network — the dashboard polls it directly. Find it in your router's connected-devices list.", "192.168.1.50"],
       ["PVS6 serial", "The serial number on the gateway's label. It is only used to log in to your own gateway (the login password is its last 5 characters) and stays in a local file on this computer. Leave blank to keep the saved one.", "the code on the PVS6 sticker"],
-      ["Background poll interval (seconds)", "How often the gateway is polled while no dashboard is open. While a dashboard is open, streaming updates every 15 seconds automatically — unless this is set above 60, in which case your setting governs even with a tab open.", "60"],
+      ["Background poll interval (seconds)", "Minimum spacing between PVS6 polls. Gentle polling caps livedata at every 15 minutes and the full device list at hourly, even with a dashboard open; a slower value here still wins.", "900"],
       ["Expected panels / inverters", "How many inverters the Devices tab expects; any that stop reporting get flagged. 0 = auto (learned from the gateway).", "20"],
       ["System size (kW)", "Your system's nameplate size. It powers the capacity gauge and the forecast. Leave blank to calculate it as panel watts × expected panels.", "8.0"],
       ["Panel rating (watts)", "The rated watts of one panel, from its spec sheet.", "400"],
@@ -1109,12 +1115,12 @@ const SECTION_HELP = {
     ]
   },
   "Sense home monitor (optional)": {
-    intro: "Sense is a home energy monitor with clamps on your mains. Connected here, it supplies the Home usage numbers while solar stays with the PVS6.",
+    intro: "Sense is a home energy monitor with clamps on your mains. Connected here, it supplies the Home usage numbers; solar normally stays with the PVS6, with Sense as the fallback when the gateway is down.",
     foot: "Changes take effect when you press 💾 Save settings at the bottom of this page.",
     fields: [
       ["Use Sense for home usage", "Master switch for the Sense integration. The Sense tab only appears when an account email and password are saved below.", "checked"],
       ["Sense data mode", "Live stream holds Sense's realtime feed open for ~1-second updates; Polling fetches every ~30 seconds instead. Live stream is the better default.", "Live stream"],
-      ["Consumption source", "Which meter the Overview and Live tabs trust for Home usage. 'Sense' falls back to the PVS6 automatically if Sense disconnects; 'PVS6' never uses Sense for the headline numbers.", "Sense"],
+      ["Consumption source", "Which meter the Overview and Live tabs trust for Home usage. 'Sense' falls back to the PVS6 automatically if Sense disconnects; 'PVS6' keeps Home usage on the gateway. Either way, if the gateway is down and Sense is configured, solar falls back to Sense.", "Sense"],
       ["Sense account email", "The email address you sign in to the Sense phone app with.", "you@example.com"],
       ["Sense password", "Your Sense app password, stored only in the local config file on this computer. Leave blank to keep the saved one.", "••••••••"],
       ["MFA code", "Only if your Sense account has two-factor authentication: type the current 6-digit code from your authenticator app, then press Test Sense connection right away — codes expire fast.", "123456"],

@@ -5,7 +5,7 @@ Sense home energy monitor. It runs entirely on your own machine (Python 3
 standard library only), polls the PVS6 over your LAN, optionally merges live
 Sense data, and stores all history locally — no cloud, no account.
 
-![version](https://img.shields.io/badge/version-2.9.2-blue)
+![version](https://img.shields.io/badge/version-2.9.4-blue)
 
 ## Features
 
@@ -21,6 +21,11 @@ Sense data, and stores all history locally — no cloud, no account.
   30 minutes, so a gateway outage doesn't invent phantom grid energy
 - **Devices** — per-inverter status, contribution and semicircular gauges,
   underperforming / stale / missing-inverter detection
+- **Gentle gateway polling** — PVS6 livedata at most every 15 minutes and
+  the full device list at most hourly, with 15/30/60-minute failure backoff
+  and no repeated logins, so a fragile gateway web server is touched as
+  little as possible. If the gateway is down and Sense is configured, live
+  solar falls back to Sense (source-labelled); panel data stays last-known
 - **Sense** — live device list, appliance costs (day / week / month / billing
   cycle), Always On and Other breakdown, today-by-hour bars, power-quality
   log, and a **Sense audit** that reviews Sense's detected devices: draw
@@ -80,6 +85,9 @@ All runtime data stays in this folder and is git-ignored: `config.json`
 - Daily energy is computed from the PVS6 lifetime counters recorded by
   the collector, counted from the first reading of each day.
 - Panels reading error / 0 W at night is normal.
-- The configured PVS6 poll interval is respected even with a dashboard
-  tab open when it's set above 60 seconds — raise it if your gateway's
-  Wi-Fi link is flaky and you'd rather poll it gently.
+- PVS6 polling is capped at a gentle cadence (livedata every 15 minutes,
+  device list hourly) regardless of the Settings interval or an open tab;
+  a slower Settings interval still wins. Solar/panel numbers can therefore
+  be up to 15 minutes / an hour old, while Sense home usage still streams
+  live. When the gateway is unreachable and Sense is configured, the live
+  solar reading comes from Sense until the PVS6 answers again.

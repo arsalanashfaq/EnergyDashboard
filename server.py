@@ -62,10 +62,20 @@ DEFAULTS = {
 }
 config = json.loads(json.dumps(DEFAULTS))
 
+# Gentle PVS6 polling (v2.9.4): the gateway's embedded web server
+# may wedge under frequent local-API use, so cap how often we touch it no
+# matter what the Settings interval or an open tab asks for. Sense's live
+# stream is unaffected; only PVS6 solar/panel data gets this cadence.
+PVS_MIN_POLL_SECONDS = 900          # livedata at most every 15 minutes
+PVS_DEVICE_LIST_SECONDS = 3600      # full device list at most hourly
+PVS_FAILURE_BACKOFF = (900, 1800, 3600)  # then hourly while it stays down
+
 lock = threading.Lock()
 poll_lock = threading.Lock()
 state = {"connected": False, "last_poll": None, "last_success": None,
          "last_error": "", "live": None, "poll_count": 0, "poll_failures": 0,
+         "consecutive_failures": 0, "next_poll_after": 0,
+         "last_fallback_history": 0,
          "last_latency_ms": None, "active_alerts": {}, "notified": {}}
 logs = []
 
@@ -195,6 +205,8 @@ class PVS:
             urllib.request.HTTPSHandler(context=self.ctx),
             urllib.request.HTTPCookieProcessor(CookieJar()))
         self.logged_in = False
+        self.devices_doc = None
+        self.devices_at = 0
 
     def _get(self, path, timeout=25):
         req = urllib.request.Request(f"https://{self.host}{path}")
@@ -211,21 +223,42 @@ class PVS:
             raise RuntimeError(f"PVS6 login did not return a session: {body[:120]}")
         self.logged_in = True
 
-    def fetch_all(self):
+    def _get_authed(self, path):
         if not self.logged_in:
             self.login()
         try:
-            live_raw = self._get("/vars?match=livedata&fmt=obj")
-            dev_raw = self._get("/cgi-bin/dl_cgi/devices/list")
+            return self._get(path)
         except urllib.error.HTTPError as e:
-            if e.code in (401, 403):
-                self.logged_in = False
-                self.login()
-                live_raw = self._get("/vars?match=livedata&fmt=obj")
-                dev_raw = self._get("/cgi-bin/dl_cgi/devices/list")
-            else:
+            if e.code not in (401, 403):
                 raise
-        return parse_all(json.loads(live_raw), json.loads(dev_raw))
+            # Session expired: one re-login and one retry, never a loop.
+            self.logged_in = False
+            self.login()
+            return self._get(path)
+
+    def fetch_all(self, force_devices=False):
+        live_raw = self._get_authed("/vars?match=livedata&fmt=obj")
+        need_devices = (force_devices or self.devices_doc is None
+                        or time.time() - self.devices_at >= PVS_DEVICE_LIST_SECONDS)
+        devices_stale = False
+        if need_devices:
+            try:
+                self.devices_doc = json.loads(
+                    self._get_authed("/cgi-bin/dl_cgi/devices/list"))
+                self.devices_at = time.time()
+            except Exception:
+                if self.devices_doc is None:
+                    raise
+                # Livedata worked; keep the cached panel list, mark it
+                # stale, and retry the device list on the next poll
+                # instead of failing the whole poll over it.
+                devices_stale = True
+                self.devices_at = time.time() - (
+                    PVS_DEVICE_LIST_SECONDS - PVS_MIN_POLL_SECONDS)
+        live = parse_all(json.loads(live_raw), self.devices_doc or {})
+        live["devices_fetched_at"] = self.devices_at or None
+        live["devices_stale"] = devices_stale
+        return live
 
 
 def fnum(v, default=None):
@@ -273,10 +306,12 @@ def parse_all(livedata, devices_doc):
 def append_history(live):
     now = time.time()
     rec = {"ts": now, "pv_kw": live["pv_kw"], "home_kw": live["home_kw"],
-           "grid_kw": live["grid_kw"], "pv_lifetime_kwh": live["pv_lifetime_kwh"],
-           "home_lifetime_kwh": live["home_lifetime_kwh"],
-           "net_lifetime_kwh": live["net_lifetime_kwh"]}
-    if int(now) % 300 < int(config.get("poll_seconds", 60)) + 1 or state["poll_count"] <= 2:
+           "grid_kw": live["grid_kw"], "pv_lifetime_kwh": live.get("pv_lifetime_kwh"),
+           "home_lifetime_kwh": live.get("home_lifetime_kwh"),
+           "net_lifetime_kwh": live.get("net_lifetime_kwh"),
+           "pv_source": live.get("pv_source") or "pvs",
+           "home_source": live.get("home_source") or "pvs"}
+    if not live.get("devices_stale"):
         rec["panels"] = [{"s": p["serial"], "p": p["power_w"], "l": p["lifetime_kwh"],
                           "st": p["state"], "ls": p["last_seen"]} for p in live["panels"]]
     with open(HISTORY_PATH, "a") as f:
@@ -1089,25 +1124,100 @@ def _stream_apply():
     _stream_state.update({"state": "live", "ts": now, "error": ""})
 
 
+def _grid_dir(grid_kw):
+    return ("exporting" if grid_kw > 0.005 else
+            "importing" if grid_kw < -0.005 else "balanced")
+
+
+def _apply_sense_solar_fallback(sv):
+    """When the PVS6 gateway is down, use Sense's solar reading (if Sense
+    is configured and reporting) instead of freezing the last PVS6 value.
+
+    Panel/lifetime data remain last-known PVS6 values and are flagged
+    stale. Home usage follows the existing consumption-source setting:
+    Sense when selected, otherwise the last PVS6 home/grid values are
+    left untouched. Fallback history is recorded at most every 15
+    minutes, and only when home usage is also coming from Sense, so the
+    production/consumption graph does not mix a live solar value with a
+    stale home value."""
+    if not sense_configured() or not sv.get("ok") or sv.get("solar_w") is None:
+        return False
+    try:
+        pv_kw = round(max(0.0, float(sv["solar_w"])) / 1000.0, 3)
+    except (TypeError, ValueError):
+        return False
+    history_live = None
+    with lock:
+        if state.get("connected") or not state.get("consecutive_failures"):
+            return False
+        live = dict(state.get("live") or {})
+        if live.get("pv_source") != "sense":
+            live["pvs_pv_kw"] = live.get("pv_kw")
+        live.setdefault("panels", [])
+        live.setdefault("supervisor", {})
+        live.setdefault("meters", {})
+        live.setdefault("pv_lifetime_kwh", None)
+        live.setdefault("home_lifetime_kwh", None)
+        live.setdefault("net_lifetime_kwh", None)
+        live.setdefault("pvs_time", None)
+        live["pv_kw"] = pv_kw
+        live["pv_source"] = "sense"
+        live["solar_fallback"] = True
+        live["devices_stale"] = True
+        live["sense"] = sv
+        if sense_wanted() and sv.get("home_w") is not None:
+            try:
+                home_kw = round(float(sv["home_w"]) / 1000.0, 3)
+            except (TypeError, ValueError):
+                home_kw = None
+            if home_kw is not None:
+                if live.get("home_source") != "sense":
+                    live["pvs_home_kw"] = live.get("home_kw")
+                    live["pvs_grid_kw"] = live.get("grid_kw")
+                live["home_kw"] = home_kw
+                live["home_source"] = "sense"
+                live["grid_kw"] = round(live["pv_kw"] - live["home_kw"], 3)
+                live["grid_dir"] = _grid_dir(live["grid_kw"])
+                now = time.time()
+                if now - state.get("last_fallback_history", 0) >= PVS_MIN_POLL_SECONDS:
+                    state["last_fallback_history"] = now
+                    history_live = dict(live)
+        if live.get("home_kw") is None:
+            live["home_kw"] = 0.0
+            live["home_source"] = "unavailable"
+        if live.get("grid_kw") is None:
+            live["grid_kw"] = 0.0
+            live["grid_dir"] = "balanced"
+        state["live"] = live
+    if history_live is not None:
+        try:
+            append_history(history_live)
+        except OSError:
+            pass
+    return True
+
+
 def _stream_push():
     """Merge the streamed Sense reading into the current live state and
     push it to any open browsers (rate-limited by the caller)."""
     sv = sense_public()
     sense_observe(sv)
-    with lock:
-        live = state.get("live")
-        if live and sense_wanted() and sv.get("ok") and sv.get("home_w") is not None:
-            live = dict(live)
-            if live.get("home_source") != "sense":
-                live["pvs_home_kw"] = live.get("home_kw")
-                live["pvs_grid_kw"] = live.get("grid_kw")
-            live["home_kw"] = round(sv["home_w"] / 1000.0, 3)
-            live["grid_kw"] = round(live["pv_kw"] - live["home_kw"], 3)
-            live["grid_dir"] = ("exporting" if live["grid_kw"] > 0.005 else
-                                "importing" if live["grid_kw"] < -0.005 else "balanced")
-            live["home_source"] = "sense"
-            live["sense"] = sv
-            state["live"] = live
+    if not state.get("connected") and state.get("consecutive_failures"):
+        _apply_sense_solar_fallback(sv)
+    else:
+        with lock:
+            live = state.get("live")
+            if live and sense_wanted() and sv.get("ok") and sv.get("home_w") is not None:
+                live = dict(live)
+                if live.get("home_source") != "sense":
+                    live["pvs_home_kw"] = live.get("home_kw")
+                    live["pvs_grid_kw"] = live.get("grid_kw")
+                live["home_kw"] = round(sv["home_w"] / 1000.0, 3)
+                live["grid_kw"] = round(live["pv_kw"] - live["home_kw"], 3)
+                live["grid_dir"] = _grid_dir(live["grid_kw"])
+                live["home_source"] = "sense"
+                live["sense"] = sv
+                state["live"] = live
     broadcast_status()
 
 
@@ -1506,15 +1616,29 @@ def get_client():
     return _client
 
 
+def effective_poll_seconds():
+    try:
+        configured_s = int(config.get("poll_seconds", 60))
+    except (TypeError, ValueError):
+        configured_s = 60
+    return max(PVS_MIN_POLL_SECONDS, configured_s)
+
+
 def poll_once(manual=False):
-    global _client
     if not configured():
+        return False
+    if time.time() < state.get("next_poll_after", 0):
+        # Cooling down (gentle cadence or failure backoff). Manual refresh
+        # and Settings saves respect this too: the point is to leave the
+        # gateway alone, whoever is asking.
         return False
     if not poll_lock.acquire(blocking=False):
         return False
     t0 = time.time()
     try:
         live = get_client().fetch_all()
+        live["pv_source"] = "pvs"
+        live["solar_fallback"] = False
         sv = sense_fetch()
         live["sense"] = sv
         sense_observe(sv)
@@ -1534,19 +1658,36 @@ def poll_once(manual=False):
             state["last_poll"] = state["last_success"] = time.time()
             state["last_error"] = ""
             state["poll_count"] += 1
+            state["consecutive_failures"] = 0
+            state["last_fallback_history"] = 0
+            state["next_poll_after"] = time.time() + effective_poll_seconds()
             state["last_latency_ms"] = round((time.time() - t0) * 1000)
         append_history(live)
         evaluate_alerts(live)
         broadcast_status()
         return True
     except Exception as e:
-        _client = None
+        # Keep the client (and its session) instead of discarding it:
+        # resetting it made every retry start with a fresh login, which
+        # is exactly the repeated-login pattern this build avoids. The
+        # backoff below spaces attempts out: 15 min, 30 min, then hourly.
         with lock:
             state["connected"] = False
             state["last_error"] = str(e)[:300]
             state["last_poll"] = time.time()
             state["poll_failures"] += 1
+            state["consecutive_failures"] = state.get("consecutive_failures", 0) + 1
+            idx = min(state["consecutive_failures"] - 1,
+                      len(PVS_FAILURE_BACKOFF) - 1)
+            state["next_poll_after"] = time.time() + PVS_FAILURE_BACKOFF[idx]
         log_event("error", f"poll failed: {e}")
+        # Gateway is down: if Sense is configured, keep solar (and, when
+        # selected, home/grid) live from Sense instead of freezing the
+        # last PVS6 reading. This also covers Sense polling mode, where
+        # there is no stream push to apply the fallback.
+        sv = sense_fetch()
+        sense_observe(sv)
+        _apply_sense_solar_fallback(sv)
         evaluate_alerts(None)
         broadcast_status()
         return False
@@ -1558,19 +1699,22 @@ def poller():
     prune_history()
     while True:
         poll_once()
-        # While a browser is streaming, tighten the gateway cadence to ~15s —
-        # unless the configured interval is slower than the 60s default, in
-        # which case the user's setting governs even with a tab open (e.g.
-        # 300s stays 300s while streaming, instead of dropping to 15s).
-        base = int(config.get("poll_seconds", 60))
-        interval = 15 if (stream_client_count() and base <= 60) else base
-        time.sleep(max(10, interval))
+        # Sleep until the next allowed attempt. An open tab no longer
+        # tightens the PVS6 cadence at all; Sense still streams live.
+        wait = state.get("next_poll_after", 0) - time.time()
+        if wait <= 0:
+            wait = effective_poll_seconds()
+        time.sleep(max(10, min(wait, 3600)))
 
 
 def test_connection():
     t0 = time.time()
+    wait = state.get("next_poll_after", 0) - time.time()
+    if wait > 0 and state.get("consecutive_failures"):
+        return {"ok": False, "latency_ms": 0,
+                "error": f"PVS6 cooldown after failed polls — next attempt in {int(wait // 60) + 1} min (gentle polling)"}
     try:
-        live = PVS(config["host"], config["serial"]).fetch_all()
+        live = get_client().fetch_all(force_devices=True)
         return {"ok": True, "latency_ms": round((time.time() - t0) * 1000),
                 "panels": len(live["panels"]), "pv_kw": live["pv_kw"],
                 "supervisor": live["supervisor"]}
@@ -1594,7 +1738,9 @@ def health():
             "last_error": state["last_error"], "last_latency_ms": state["last_latency_ms"],
             "history_records": recs_count, "history_bytes": size,
             "active_alerts": len(state["active_alerts"]),
-            "sense_ok": _sense["ok"], "version": "2.9.2"}
+            "consecutive_failures": state.get("consecutive_failures", 0),
+            "next_poll_after": state.get("next_poll_after") or None,
+            "sense_ok": _sense["ok"], "version": "2.9.4"}
 
 
 # ---------------- HTTP ----------------
@@ -1778,6 +1924,8 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             data = {}
         if self.path == "/api/config":
+            global _client
+            old_host, old_serial = config.get("host"), config.get("serial")
             keep_serial = config.get("serial")
             keep_pw = config["email"].get("password")
             keep_sense_pw = (config.get("sense") or {}).get("password")
@@ -1789,9 +1937,15 @@ class Handler(BaseHTTPRequestHandler):
             if not (data.get("sense") or {}).get("password"):
                 config["sense"]["password"] = keep_sense_pw
             save_config_file()
+            if config.get("host") != old_host or config.get("serial") != old_serial:
+                _client = None
+                state["consecutive_failures"] = 0
+                state["next_poll_after"] = 0
             log_event("info", "settings saved")
             ok = poll_once(manual=True)
-            return self._json({"ok": True, "connected": ok and state["connected"],
+            return self._json({"ok": True, "connected": state["connected"],
+                               "polled": ok,
+                               "next_poll_after": state.get("next_poll_after") or None,
                                "last_error": state["last_error"]})
         if self.path == "/api/config/import":
             keep_serial = config.get("serial")
@@ -1804,6 +1958,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/refresh":
             ok = poll_once(manual=True)
             return self._json({"ok": ok, "connected": state["connected"],
+                               "next_poll_after": state.get("next_poll_after") or None,
                                "last_error": state["last_error"], "live": state["live"]})
         if self.path == "/api/test":
             return self._json(test_connection())
@@ -1914,7 +2069,7 @@ class Server(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     load_config()
-    log_event("info", f"Energy Dashboard v2.9.2 (streaming + Sense full + Sense live stream + Forecast + dynamic tabs + seasonal backgrounds + LAN access + Sense Audit + category-alert fix + configurable system specs + version footer + poll-interval respected while streaming) starting on port {PORT}")
+    log_event("info", f"Energy Dashboard v2.9.4 (gentle PVS6 polling + Sense solar fallback when gateway is down) starting on port {PORT}")
     threading.Thread(target=poller, daemon=True).start()
     threading.Thread(target=sense_streamer, daemon=True).start()
     print(f"Energy Dashboard running at http://127.0.0.1:{PORT}")

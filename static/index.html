@@ -95,7 +95,7 @@
           <circle cx="120" cy="89" r="8" fill="#fbbf24"/>
           <text x="120" y="133" class="fnode-val fv-solar">—</text>
           <text x="120" y="178" class="fnode-lab">SOLAR</text>
-          <text x="120" y="194" class="fnode-src">PVS6</text>
+          <text x="120" y="194" class="fnode-src" id="fSolarSrc">PVS6</text>
         </g>
         <g class="fnode" data-node="home">
           <circle cx="330" cy="105" r="66" fill="transparent"/>
@@ -337,8 +337,8 @@
       <h2>Connection (admin)</h2>
       <label>PVS6 IP address <input id="sHost" type="text"></label>
       <label>PVS6 serial (leave blank to keep saved) <input id="sSerial" type="text" placeholder="••••••••"></label>
-      <label>Background poll interval (seconds) — only used when no dashboard is open <input id="sPoll" type="number" min="15" step="5"></label>
-      <p class="note" id="pollNote">While this dashboard is open, streaming pulls new readings every 15 seconds automatically.</p>
+      <label>Background poll interval (seconds) — gentle polling caps PVS6 livedata at 15 minutes <input id="sPoll" type="number" min="15" step="5"></label>
+      <p class="note" id="pollNote">PVS6 polling stays gentle even while this dashboard is open: livedata at most every 15 minutes, device list hourly. Sense still streams live.</p>
       <label>Expected panels / inverters (0 = auto) <input id="sExpected" type="number" min="0"></label>
       <label>System size (kW — blank = panel watts × expected panels) <input id="sCapacityKw" type="number" min="0" step="0.01"></label>
       <label>Panel rating (watts per panel) <input id="sPanelW" type="number" min="0" step="1"></label>
@@ -348,7 +348,7 @@
     </div>
     <div class="card">
       <h2>Sense home monitor (optional)</h2>
-      <p class="note">Sense has no official API — this connects through Sense's cloud using the same unofficial API as Home Assistant (the <code>sense_energy</code> library). When enabled, Sense becomes the source for <b>Home usage</b> — its clamps sit on your mains — while solar and panels stay with the PVS6. Your Sense credentials stay in config.json on this Mac only. One-time setup: in Terminal run <code>pip3 install --user sense_energy</code>.</p>
+      <p class="note">Sense has no official API — this connects through Sense's cloud using the same unofficial API as Home Assistant (the <code>sense_energy</code> library). When enabled, Sense becomes the source for <b>Home usage</b> — its clamps sit on your mains. Solar normally stays with the PVS6, but if the gateway is down the dashboard uses Sense’s solar reading as a fallback; per-panel data remains last-known from the PVS6. Your Sense credentials stay in config.json on this Mac only. One-time setup: in Terminal run <code>pip3 install --user sense_energy</code>.</p>
       <label class="check"><input id="nEnabled" type="checkbox"> Use Sense for home usage</label>
       <label>Sense data mode
         <select id="nMode">
