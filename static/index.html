@@ -28,9 +28,20 @@
       <span class="hl">🏠 <span id="hdHome">—</span> <small>consumption</small></span>
       <span class="hl clock" id="hdClock">—</span>
     </div>
-    <span id="gwPill" class="pill off">Gateway: —</span>
-    <span id="sensePill" class="pill off">Sense: —</span>
-    <button id="themeBtn" class="secondary" title="Toggle light/dark">🌗</button>
+    <button id="gwPill" class="hstat st-off" type="button" title="Gateway: —" aria-label="Gateway: —">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="3" y="14" width="18" height="7" rx="1.5"/><path d="M7 14V7M12 14V4M17 14V9"/></svg>
+      <small>Gateway</small><span class="hstat-dot" aria-hidden="true"></span>
+      <span class="hstat-slash" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke-linecap="round"><path d="M4 20L20 4"/></svg></span>
+    </button>
+    <button id="sensePill" class="hstat st-off" type="button" title="Sense: —" aria-label="Sense: —">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg>
+      <small>Sense</small><span class="hstat-dot" aria-hidden="true"></span>
+      <span class="hstat-slash" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke-linecap="round"><path d="M4 20L20 4"/></svg></span>
+    </button>
+    <button id="themeBtn" class="hstat hstat-theme" type="button" title="Toggle light/dark" aria-label="Toggle light/dark">
+      <svg class="ic-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="ic-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    </button>
   </div>
 </header>
 
@@ -65,64 +76,47 @@
         <h2>Your solar, live</h2>
         <p class="hero-sub" id="heroSub">Connecting to your PVS6…</p>
         <div class="hero-pv"><span id="heroPv">—</span> <small>solar right now</small></div>
-        <p class="fusion-hint">Hover the flow nodes below — solar, home, grid — for the details behind each one.</p>
+        <p class="fusion-hint">Hover a cell below — solar, home, grid — for the details behind each one.</p>
       </div>
       <div class="hero-right">
-        <div class="gauge" id="gauge"><div class="gauge-in"><div id="gaugeVal">—</div><div class="gauge-cap">of capacity</div></div></div>
-        <p class="hero-cap">Producing vs your system size<br><span id="heroToday">solar share of your home's current load</span></p>
+        <div class="capbar" id="capBar" role="img" aria-label="Solar production as a percentage of system capacity">
+          <div class="capbar-lab">Producing vs your system size</div>
+          <div class="capbar-val" id="capBarVal">—</div>
+          <div class="capbar-track"><i id="capBarFill"></i></div>
+          <div class="capbar-ticks"><span>0</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+          <div class="capbar-meta" id="capBarMeta"></div>
+        </div>
+        <p class="hero-cap"><span id="heroToday">solar share of your home's current load</span></p>
       </div>
       </div>
       <div class="fusion-body">
       <div class="fusion-flowwrap">
-      <svg class="flowSvg fusionSvg" viewBox="0 0 660 210" role="img" aria-label="Live energy flow between solar, home, and grid">
-        <defs>
-          <linearGradient id="fgSolar" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fbbf24"/><stop offset="1" stop-color="#f97316"/></linearGradient>
-          <linearGradient id="fgHome" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#2563eb"/></linearGradient>
-          <linearGradient id="fgGrid" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c084fc"/><stop offset="1" stop-color="#7c3aed"/></linearGradient>
-        </defs>
-        <path class="flow-line solar-line" d="M168,105 H274" fill="none"/>
-        <path class="flow-line grid-line" d="M386,105 H490" fill="none"/>
-        <g class="fnode" data-node="solar">
-          <circle cx="120" cy="105" r="60" fill="transparent"/>
-          <circle cx="120" cy="105" r="53" fill="url(#fgSolar)" opacity=".16"/>
-          <circle class="node-ring" cx="120" cy="105" r="44" fill="rgba(8,12,24,.55)" stroke="url(#fgSolar)" stroke-width="2.5"/>
-          <g stroke="#fcd34d" stroke-width="2.4" stroke-linecap="round">
-            <line x1="120" y1="73" x2="120" y2="78"/><line x1="120" y1="100" x2="120" y2="105"/>
-            <line x1="104" y1="89" x2="109" y2="89"/><line x1="131" y1="89" x2="136" y2="89"/>
-            <line x1="109" y1="78" x2="112" y2="81"/><line x1="128" y1="97" x2="131" y2="100"/>
-            <line x1="131" y1="78" x2="128" y2="81"/><line x1="112" y1="97" x2="109" y2="100"/>
-          </g>
-          <circle cx="120" cy="89" r="8" fill="#fbbf24"/>
-          <text x="120" y="133" class="fnode-val fv-solar">—</text>
-          <text x="120" y="178" class="fnode-lab">SOLAR</text>
-          <text x="120" y="194" class="fnode-src" id="fSolarSrc">PVS6</text>
-        </g>
-        <g class="fnode" data-node="home">
-          <circle cx="330" cy="105" r="66" fill="transparent"/>
-          <circle cx="330" cy="105" r="59" fill="url(#fgHome)" opacity=".16"/>
-          <circle class="node-ring" cx="330" cy="105" r="50" fill="rgba(8,12,24,.55)" stroke="url(#fgHome)" stroke-width="2.5"/>
-          <polygon points="335,68 315,96 327,96 321,114 347,84 334,84" fill="url(#fgHome)"/>
-          <text x="330" y="140" class="fnode-val fv-home">—</text>
-          <text x="330" y="178" class="fnode-lab">HOME</text>
-          <text x="330" y="194" class="fnode-src" id="fHomeSrc">—</text>
-        </g>
-        <g class="fnode" data-node="grid">
-          <circle cx="540" cy="105" r="60" fill="transparent"/>
-          <circle cx="540" cy="105" r="53" fill="url(#fgGrid)" opacity=".16"/>
-          <circle class="node-ring" cx="540" cy="105" r="44" fill="rgba(8,12,24,.55)" stroke="url(#fgGrid)" stroke-width="2.5"/>
-          <path d="M540,72 L530,102 M540,72 L550,102 M540,72 V102 M528,83 H552 M531,93 H549" stroke="#c4b5fd" stroke-width="2.2" fill="none" stroke-linecap="round"/>
-          <text x="540" y="133" class="fnode-val fv-grid">—</text>
-          <text x="540" y="178" class="fnode-lab">GRID</text>
-          <text x="540" y="194" class="fnode-src" id="fGridSrc">—</text>
-        </g>
-      </svg>
-      <p class="note flowNote">Dots flow while power is moving.</p>
+      <div class="itable-wrap">
+        <table class="itable" id="instrumentTable" aria-label="Live power by meter">
+          <thead><tr><th scope="col">Meter</th><th scope="col">Solar</th><th scope="col">Home</th><th scope="col">Grid</th></tr></thead>
+          <tbody>
+            <tr class="it-row" id="pvsRow">
+              <td class="it-meter"><span id="pvsRowTitle">PVS6</span><small id="pvsRowMeta"></small></td>
+              <td class="it-cell" data-node="solar"><span class="it-val" id="pvsSolarVal">—</span><div class="it-bar"><i id="pvsSolarBar" class="it-solar"></i></div></td>
+              <td class="it-cell" data-node="home"><span class="it-val" id="pvsHomeVal">—</span><div class="it-bar"><i id="pvsHomeBar" class="it-home"></i></div></td>
+              <td class="it-cell" data-node="grid"><span class="it-val" id="pvsGridVal">—</span><div class="it-bar"><i id="pvsGridBar" class="it-grid"></i></div></td>
+            </tr>
+            <tr class="it-row hidden" id="senseRow">
+              <td class="it-meter"><span id="senseRowTitle">SENSE</span><small id="senseRowMeta">grid calculated</small></td>
+              <td class="it-cell" data-node="solar"><span class="it-val" id="senseSolarVal">—</span><div class="it-bar"><i id="senseSolarBar" class="it-solar"></i></div></td>
+              <td class="it-cell" data-node="home"><span class="it-val" id="senseHomeVal">—</span><div class="it-bar"><i id="senseHomeBar" class="it-home"></i></div></td>
+              <td class="it-cell" data-node="grid"><span class="it-val" id="senseGridVal">—</span><div class="it-bar"><i id="senseGridBar" class="it-grid"></i></div></td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="note instrumentNote" id="instrumentNote"></p>
+      </div>
       </div>
       <aside class="fusion-rail" id="fusionRail">
         <div class="rail-kicker" id="railKicker">SYSTEM AT A GLANCE</div>
         <div class="rail-title" id="railTitle">All systems reporting</div>
         <div class="rail-rows" id="railRows"><div class="rail-row"><span>Waiting for data…</span><b></b></div></div>
-        <div class="rail-foot">Hover a node to inspect it. This panel follows your mouse.</div>
+        <div class="rail-foot">Hover a cell to inspect it. This panel follows your mouse.</div>
       </aside>
       </div>
       <div class="fc-strip hidden" id="fcStrip">
@@ -233,7 +227,7 @@
     <div class="card">
       <h2>Appliance costs (Sense)</h2>
       <div id="snCosts" class="tablewrap"></div>
-      <p class="note">Energy by appliance for each period, from Sense trends. Month cost uses your $/kWh rate from Settings → Billing &amp; costs. “Other” and “Always On” are Sense's own categories for loads it hasn't identified individually.</p>
+      <p class="note">Energy by appliance for each period, from Sense trends. Month cost uses your $/kWh rate from Settings → Preferences. “Other” and “Always On” are Sense's own categories for loads it hasn't identified individually.</p>
       <button id="snCsv" class="secondary">Download Sense appliances CSV</button>
     </div>
     <div class="card" id="auditCard">
@@ -294,7 +288,7 @@
         <h2 id="fcChartTitle" style="margin:0">Forecast</h2>
       </div>
       <canvas id="fcChart" width="900" height="220"></canvas>
-      <p class="note" id="fcNote">Forecast by Forecast.Solar — the free solar forecast service also used by Home Assistant — for the ZIP, roof tilt and panel direction in Settings → Solar forecast. It's weather-based, so treat it as a good estimate, not a promise.</p>
+      <p class="note" id="fcNote">Forecast for the ZIP, roof tilt and panel direction in Settings → Solar forecast card. Source and last-updated time are shown here once it loads. It's weather-based, so treat it as a good estimate, not a promise.</p>
     </div>
     <div class="card hidden" id="fcBarsCard">
       <h2 id="fcBarsTitle">This week</h2>
@@ -329,82 +323,160 @@
 
   <!-- SETTINGS -->
   <section class="view hidden" id="view-settings">
-    <div class="row" style="justify-content:flex-end;margin-bottom:10px">
-      <button class="secondary" id="expandAll">Expand all</button>
-      <button class="secondary" id="collapseAll">Collapse all</button>
-    </div>
-    <div class="card">
-      <h2>Connection (admin)</h2>
-      <label>PVS6 IP address <input id="sHost" type="text"></label>
-      <label>PVS6 serial (leave blank to keep saved) <input id="sSerial" type="text" placeholder="••••••••"></label>
-      <label>Background poll interval (seconds) — gentle polling caps PVS6 livedata at 15 minutes <input id="sPoll" type="number" min="15" step="5"></label>
-      <p class="note" id="pollNote">PVS6 polling stays gentle even while this dashboard is open: livedata at most every 15 minutes, device list hourly. Sense still streams live.</p>
-      <label>Expected panels / inverters (0 = auto) <input id="sExpected" type="number" min="0"></label>
-      <label>System size (kW — blank = panel watts × expected panels) <input id="sCapacityKw" type="number" min="0" step="0.01"></label>
+    <p class="note set-intro">Each card shows whether it's working; Configure opens its settings. Every card saves on its own — unsaved edits are flagged on the card and kept if you open another card.</p>
+    <div class="card set-card" data-card="pvs">
+      <div class="set-card-head">
+        <div class="set-card-title"><b>PVS6 gateway</b> <span class="pill off" id="pill-pvs">—</span>
+        <span class="dirty-flag hidden" data-dirty-badge="pvs">● unsaved</span>
+        <div class="set-card-sum" id="sum-pvs">—</div></div>
+        <span class="set-card-actions"><button type="button" class="sec-help" data-help="PVS6 gateway" title="Help — what each setting here does">?</button>
+        <button type="button" class="secondary set-configure" data-configure="pvs" aria-expanded="false">Configure</button></span>
+      </div>
+      <div class="sec-body set-card-body hidden" data-card-body="pvs">
+
+      <label>Gateway IP address <input id="sHost" type="text"></label>
+      <label>Gateway serial (leave blank to keep saved) <input id="sSerial" type="text" placeholder="••••••••"></label>
+      <p class="set-group-label">How the dashboard talks to the gateway</p>
+      <label class="radio-card"><input type="radio" name="sPvsMode" value="poll"> <span><b>Check every 15 minutes (gentle polling)</b><br><span class="sub">Gentle on the gateway; solar updates in steps. Sense still streams live.</span></span></label>
+      <label class="radio-card"><input type="radio" name="sPvsMode" value="websocket"> <span><b>Live stream (WebSocket)</b><br><span class="sub">Updates about every second, no repeated polling; falls back to Sense solar if the stream drops.</span></span></label>
+      <div id="pollWrap">
+      <label>Background poll interval (seconds) <input id="sPoll" type="number" min="15" step="5"></label>
+      <p class="note" id="pollNote">PVS6 polling stays gentle even while this dashboard is open: livedata at most every 15 minutes, device list hourly — that 15-minute cap wins over a faster interval here; a slower one still applies. Sense still streams live.</p>
+      </div>
+            <p class="set-group-label">System</p>
+
+      <label>System size (kW — blank = panel watts × panels) <input id="sCapacityKw" type="number" min="0" step="0.01"></label>
       <label>Panel rating (watts per panel) <input id="sPanelW" type="number" min="0" step="1"></label>
-      <label>Data retention (days, 0 = keep forever) <input id="sRetention" type="number" min="0"></label>
-      <button id="sTest" class="secondary">Gateway connectivity test</button>
+      <label>Panels / inverters expected (0 = auto) <input id="sExpected" type="number" min="0"></label>
+      
+      <button id="sTest" class="secondary">Save &amp; test connection</button>
       <span id="sTestMsg" class="msg"></span>
+      <p class="note">The test saves the gateway card first, then tests exactly what you typed.</p>
+      <div class="set-save-row"><span class="dirty-flag hidden" data-dirty="pvs">● Unsaved changes</span><button type="button" class="set-card-save" data-save-card="pvs" disabled>💾 Save gateway</button><span class="msg" data-save-msg="pvs"></span></div>
+      </div>
     </div>
-    <div class="card">
-      <h2>Sense home monitor (optional)</h2>
-      <p class="note">Sense has no official API — this connects through Sense's cloud using the same unofficial API as Home Assistant (the <code>sense_energy</code> library). When enabled, Sense becomes the source for <b>Home usage</b> — its clamps sit on your mains. Solar normally stays with the PVS6, but if the gateway is down the dashboard uses Sense’s solar reading as a fallback; per-panel data remains last-known from the PVS6. Your Sense credentials stay in config.json on this Mac only. One-time setup: in Terminal run <code>pip3 install --user sense_energy</code>.</p>
+    <div class="card set-card" data-card="sense">
+      <div class="set-card-head">
+        <div class="set-card-title"><b>Sense home monitor</b> <span class="pill off" id="pill-sense">—</span>
+        <span class="dirty-flag hidden" data-dirty-badge="sense">● unsaved</span>
+        <div class="set-card-sum" id="sum-sense">—</div></div>
+        <span class="set-card-actions"><button type="button" class="sec-help" data-help="Sense" title="Help — what each setting here does">?</button>
+        <button type="button" class="secondary set-configure" data-configure="sense" aria-expanded="false">Configure</button></span>
+      </div>
+      <div class="sec-body set-card-body hidden" data-card-body="sense">
+
       <label class="check"><input id="nEnabled" type="checkbox"> Use Sense for home usage</label>
-      <label>Sense data mode
-        <select id="nMode">
-          <option value="stream">Live stream — updates every second</option>
-          <option value="poll">Polling — updates every ~30 seconds</option>
-        </select>
-      </label>
-      <label>Consumption source
-        <select id="nSource">
-          <option value="sense">Sense — falls back to the PVS6 if Sense disconnects</option>
-          <option value="pvs">PVS6 solar gateway</option>
-        </select>
-      </label>
+      <div id="senseFields">
+      <p class="note">Sense has no official API — this connects through Sense's cloud using the same unofficial API as Home Assistant (the <code>sense_energy</code> library). Its clamps sit on your mains, so it measures the whole home. Solar normally stays with the PVS6, but if the gateway is down the dashboard uses Sense’s solar reading as a fallback; per-panel data remains last-known from the PVS6. Your Sense credentials stay in config.json on this Mac only. One-time setup: in Terminal run <code>pip3 install --user sense_energy</code>.</p>
       <label>Sense account email <input id="nEmail" type="text" autocomplete="off"></label>
       <label>Sense password (blank = keep saved) <input id="nPass" type="password" placeholder="••••••••"></label>
-      <label>MFA code (only if your Sense account uses two-factor — enter the current code, then test right away) <input id="nMfa" type="text" inputmode="numeric" placeholder="6-digit code"></label>
-      <button id="nTest" class="secondary">Test Sense connection</button>
+      <label>Home usage measured by
+        <select id="nSource">
+          <option value="sense">Sense — falls back to the gateway if Sense disconnects</option>
+          <option value="pvs">Gateway (PVS6)</option>
+        </select>
+      </label>
+      <p class="note">This picks which meter the Overview and Live tabs trust for <b>Home usage</b> — separate from how often either meter updates, below.</p>
+      <label>Sense updates
+        <select id="nMode">
+          <option value="stream">Live stream — updates every second</option>
+          <option value="poll">Every ~30 seconds</option>
+        </select>
+      </label>
+      <button type="button" id="mfaToggle" class="secondary">My Sense account uses two-factor codes</button>
+      <div id="mfaWrap" class="hidden">
+      <label>MFA code (enter the current code, then test right away) <input id="nMfa" type="text" inputmode="numeric" placeholder="6-digit code"></label>
+      </div>
+      <button id="nTest" class="secondary">Save &amp; test Sense connection</button>
       <span id="nTestMsg" class="msg"></span>
       <p class="note" id="senseStatus">Sense status: —</p>
-      <label class="check"><input id="nAlerts" type="checkbox"> Sense appliance alerts (appliance finished · running too long) — delivered like other alerts (banner/email/webhook)</label>
-      <label>Long-run alert after (hours of continuous running) <input id="nLongHours" type="number" step="0.5" min="0.5"></label>
+      </div>
+            <div class="set-save-row"><span class="dirty-flag hidden" data-dirty="sense">● Unsaved changes</span><button type="button" class="set-card-save" data-save-card="sense" disabled>💾 Save sense</button><span class="msg" data-save-msg="sense"></span></div>
+      </div>
     </div>
-    <div class="card">
-      <h2>Billing &amp; costs</h2>
+    <div class="card set-card" data-card="backfill">
+      <div class="set-card-head">
+        <div class="set-card-title"><b>History backfill</b> <span class="pill off" id="pill-backfill">—</span>
+        <span class="dirty-flag hidden" data-dirty-badge="backfill">● unsaved</span>
+        <div class="set-card-sum" id="sum-backfill">—</div></div>
+        <span class="set-card-actions"><button type="button" class="sec-help" data-help="History &amp; backfill" title="Help — what each setting here does">?</button>
+        <button type="button" class="secondary set-configure" data-configure="backfill" aria-expanded="false">Configure</button></span>
+      </div>
+      <div class="sec-body set-card-body hidden" data-card-body="backfill">
+
+      <label class="check"><input id="bfEnabled" type="checkbox"> Fill history gaps automatically on startup</label>
+      <div id="bfFields">
+      <p class="note">When this dashboard is off, the PVS6 cannot replay the missing hours — but the clouds can, at hourly resolution. SunStrong's free tier provides per-panel hourly <b>production</b> (premium accounts also get system consumption/grid); Sense provides hourly <b>consumption</b> and provisional production, using your Sense login from the Sense card — no second password. Backfill runs on startup and on demand, only fills gaps longer than 2 hours (most recent 31 days per run), and never overwrites live records. Backfilled hours are labelled with their source. Your SunStrong login stays in config.json on this Mac only and is excluded from config export. One-time setup if backfill reports a connection failure: in Terminal run <code>pip3 install --user curl_cffi</code> (SunStrong's data host rejects plain Python connections), and for Sense consumption <code>pip3 install --user -U sense_energy</code>.</p>
+      <label>SunStrong username (app email) <input id="bfUser" type="text" autocomplete="off"></label>
+      <label>SunStrong password (blank = keep saved) <input id="bfPass" type="password" placeholder="••••••••"></label>
+      <button type="button" id="bfTzToggle" class="secondary">Rarely needed: site timezone</button>
+      <div id="bfTzWrap" class="hidden">
+      <label>Site timezone (blank = SunStrong site timezone) <input id="bfTz" type="text" placeholder="e.g. America/Chicago"></label>
+      </div>
+      <button id="bfRun" class="secondary">Save &amp; backfill now</button>
+      <span id="bfMsg" class="msg"></span>
+      <p class="note" id="bfStatus">Backfill status: —</p>
+      </div>
+            <div class="set-save-row"><span class="dirty-flag hidden" data-dirty="backfill">● Unsaved changes</span><button type="button" class="set-card-save" data-save-card="backfill" disabled>💾 Save backfill</button><span class="msg" data-save-msg="backfill"></span></div>
+      </div>
+    </div>
+    <div class="card set-card" data-card="forecast">
+      <div class="set-card-head">
+        <div class="set-card-title"><b>Solar forecast</b> <span class="pill off" id="pill-forecast">—</span>
+        <span class="dirty-flag hidden" data-dirty-badge="forecast">● unsaved</span>
+        <div class="set-card-sum" id="sum-forecast">—</div></div>
+        <span class="set-card-actions"><button type="button" class="sec-help" data-help="Forecast" title="Help — what each setting here does">?</button>
+        <button type="button" class="secondary set-configure" data-configure="forecast" aria-expanded="false">Configure</button></span>
+      </div>
+      <div class="sec-body set-card-body hidden" data-card-body="forecast">
+
+      <p class="note">Powers the Forecast tab: expected production from Forecast.Solar (free, no account needed) for your location, roof tilt and panel direction, using your system size from the PVS6 gateway card. The Forecast tab appears once a ZIP code is saved.</p>
+      <label>ZIP code <input id="fZip" type="text" inputmode="numeric" autocomplete="off" placeholder="5-digit ZIP"></label>
+      <label>Roof tilt (degrees — 0 = flat, 90 = wall) <input id="fTilt" type="number" min="0" max="90" step="1"></label>
+      <label>Panels face (compass degrees — 90 = east, 180 = south, 270 = west) <input id="fAz" type="number" min="0" max="359" step="1"></label>
+            <div class="set-save-row"><span class="dirty-flag hidden" data-dirty="forecast">● Unsaved changes</span><button type="button" class="set-card-save" data-save-card="forecast" disabled>💾 Save forecast</button><span class="msg" data-save-msg="forecast"></span></div>
+      </div>
+    </div>
+    <div class="card set-card" data-card="preferences">
+      <div class="set-card-head">
+        <div class="set-card-title"><b>Preferences</b> <span class="pill off" id="pill-preferences">—</span>
+        <span class="dirty-flag hidden" data-dirty-badge="preferences">● unsaved</span>
+        <div class="set-card-sum" id="sum-preferences">—</div></div>
+        <span class="set-card-actions"><button type="button" class="sec-help" data-help="Preferences" title="Help — what each setting here does">?</button>
+        <button type="button" class="secondary set-configure" data-configure="preferences" aria-expanded="false">Configure</button></span>
+      </div>
+      <div class="sec-body set-card-body hidden" data-card-body="preferences">
+<p class="set-group-label">Electric bill & rates</p>
       <p class="note">Used for appliance cost estimates and the billing-cycle projection in the Sense tab. Enter your own utility's per-kWh rate, the fixed charges on your bill, and the day of the month your billing cycle starts.</p>
       <label>Electric rate ($/kWh) <input id="bRate" type="number" step="0.0001" min="0"></label>
       <label>Fixed charges per bill ($) <input id="bFixed" type="number" step="0.01" min="0"></label>
       <label>Billing cycle starts on day of month <input id="bCycleDay" type="number" min="1" max="28"></label>
-    </div>
-    <div class="card">
-      <h2>Solar forecast</h2>
-      <p class="note">Powers the Forecast tab: expected production from Forecast.Solar (free, no account needed) for your location, roof tilt and panel direction, using your system size from the Connection settings.</p>
-      <label>ZIP code <input id="fZip" type="text" inputmode="numeric" autocomplete="off" placeholder="5-digit ZIP"></label>
-      <label>Roof tilt (degrees — 0 = flat, 90 = wall) <input id="fTilt" type="number" min="0" max="90" step="1"></label>
-      <label>Panel direction (compass degrees — 90 = east, 180 = south, 270 = west) <input id="fAz" type="number" min="0" max="359" step="1"></label>
-    </div>
-    <div class="card">
-      <h2>Dashboard tabs</h2>
-      <p class="note">Drag the rows by their ⠿ handle (or use the move buttons) to arrange the tab bar — the change applies as soon as you save. The Sense tab only appears when Sense account information is saved above, and the Forecast tab only appears when a ZIP code is saved, regardless of their position here.</p>
-      <div id="tabOrderList"></div>
-    </div>
-    <div class="card">
-      <h2>Alert rules</h2>
+            <p class="set-group-label">Alerts &amp; delivery</p>
+
+      <p class="note">Alerts always appear as a banner and in the Alerts tab. Email and webhook delivery are optional, below.</p>
+      <p class="set-group-label">Rules</p>
       <label>Gateway offline after (minutes) <input id="aOffline" type="number" min="1"></label>
       <label class="check"><input id="aLowProdOn" type="checkbox"> Low production rule enabled</label>
+      <div id="lowProdFields">
       <label>Low production threshold (kW) <input id="aLowProdKw" type="number" step="0.1" min="0"></label>
       <label>Low production window start <input id="aLowProdStart" type="time"></label>
       <label>Low production window end <input id="aLowProdEnd" type="time"></label>
+      </div>
       <label class="check"><input id="aMissingOn" type="checkbox"> Missing inverters rule enabled</label>
       <label class="check"><input id="aLowDailyOn" type="checkbox"> Low daily production rule enabled</label>
+      <div id="lowDailyFields">
       <label>Low daily threshold (kWh) <input id="aLowDailyKwh" type="number" step="0.5" min="0"></label>
       <label>Low daily check after <input id="aLowDailyAfter" type="time"></label>
+      </div>
       <label>Underperforming if lifetime below % of average (0.88 = 88%) <input id="aUnder" type="number" step="0.01" min="0.5" max="1"></label>
-    </div>
-    <div class="card">
-      <h2>Email alerts (SMTP)</h2>
+      <p class="set-group-label">Sense appliance alerts</p>
+      <label class="check"><input id="nAlerts" type="checkbox"> Appliance finished / running too long (needs Sense)</label>
+      <div id="longRunWrap">
+      <label>Long-run alert after (hours of continuous running) <input id="nLongHours" type="number" step="0.5" min="0.5"></label>
+      </div>
+      <p class="set-group-label">Delivery</p>
+      <label class="check"><input id="emailOn" type="checkbox"> Email alerts (SMTP)</label>
+      <div id="emailFields">
       <label>SMTP host <input id="eHost" type="text" placeholder="smtp.gmail.com"></label>
       <label>SMTP port <input id="ePort" type="number"></label>
       <label>Username <input id="eUser" type="text"></label>
@@ -412,34 +484,38 @@
       <label>From <input id="eFrom" type="text"></label>
       <label>To <input id="eTo" type="text"></label>
       <label class="check"><input id="eTls" type="checkbox"> Use STARTTLS</label>
-    </div>
-    <div class="card">
-      <h2>Webhook / Home Assistant</h2>
+      </div>
+      <p class="note">Turning email off and saving disables it (clears the SMTP host and recipient; the other fields are kept for when you turn it back on).</p>
+      <label class="check"><input id="webhookOn" type="checkbox"> Webhook / Home Assistant delivery</label>
+      <div id="webhookFields">
       <label>Webhook URL (POSTed JSON on new alerts) <input id="wUrl" type="text" placeholder="https://…"></label>
       <label>Home Assistant webhook URL <input id="wHa" type="text" placeholder="https://…/api/webhook/…"></label>
-    </div>
-    <div class="card">
-      <h2>Configuration export / import</h2>
-      <p class="sub">Export excludes the serial and email password. Paste an export here to import it (serial/password are kept unless included).</p>
+      </div>
+      <p class="note">Turning webhooks off and saving clears both URLs.</p>
+            <p class="set-group-label">Data &amp; appearance</p>
+
+      <p class="set-group-label">Tab order</p>
+      <p class="note">Drag the rows by their ⠿ handle (or use the move buttons) to arrange the tab bar — the change applies as soon as you save. The Sense tab only appears when Sense account information is saved, and the Forecast tab only appears when a ZIP code is saved, regardless of their position here.</p>
+      <div id="tabOrderList"></div>
+      <p class="set-group-label">History</p>
+      <label>Data retention (days, 0 = keep forever) <input id="sRetention" type="number" min="0"></label>
+      <p class="set-group-label">Configuration export / import</p>
+      <p class="sub">Export excludes the serial and all passwords (email, Sense, SunStrong). Paste an export here to import it (serial/password are kept unless included). Export and import act immediately — they don't use the card Save buttons.</p>
       <textarea id="cfgText" rows="6" spellcheck="false"></textarea>
       <button id="cfgExport" class="secondary">Export config</button>
       <button id="cfgImport" class="secondary">Import config</button>
       <span id="cfgMsg" class="msg"></span>
-    </div>
-    <div class="card">
-      <h2>Data & diagnostics</h2>
+      <p class="set-group-label">Diagnostics</p>
       <button id="rebuildBtn" class="secondary">Rebuild summaries from raw data</button>
       <span id="rebuildMsg" class="msg"></span>
       <h2 style="margin-top:18px">API health</h2>
       <div id="healthBox" class="sub">—</div>
       <h2 style="margin-top:18px">Collector logs</h2>
       <div id="logsBox" class="logs">—</div>
+            <div class="set-save-row"><span class="dirty-flag hidden" data-dirty="preferences">● Unsaved changes</span><button type="button" class="set-card-save" data-save-card="preferences" disabled>💾 Save preferences</button><span class="msg" data-save-msg="preferences"></span></div>
+      </div>
     </div>
   </section>
-  <div id="saveBar" class="savebar hidden">
-    <button id="saveSettings">💾 Save settings</button>
-    <span id="saveMsg" class="msg"></span>
-  </div>
   <div id="chartTip" class="chart-tip hidden"></div>
   <div id="helpPop" class="helppop hidden" role="dialog" aria-label="Section help"></div>
 </main>

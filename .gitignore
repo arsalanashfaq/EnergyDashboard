@@ -7,6 +7,8 @@ collector.log
 sense_state.json
 sense_audit.json
 forecast_history.json
+forecast_cache.json
+geocode_cache.json
 *.log
 __pycache__/
 .DS_Store

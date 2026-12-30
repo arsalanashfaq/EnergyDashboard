@@ -10,11 +10,37 @@ let SYS_CAP_KW = 0, PANEL_W = 0, SYS_EXPECTED = 0;
 // theme
 const savedTheme = localStorage.getItem("pvs-theme") || "dark";
 document.documentElement.dataset.theme = savedTheme;
+function syncThemeBtn() {
+  const label = document.documentElement.dataset.theme === "dark"
+    ? "Switch to light theme" : "Switch to dark theme";
+  const b = $("themeBtn");
+  if (b) { b.title = label; b.setAttribute("aria-label", label); }
+}
+syncThemeBtn();
 $("themeBtn").onclick = () => {
   const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = t;
   localStorage.setItem("pvs-theme", t);
+  syncThemeBtn();
 };
+
+// header status icons (v2.9.21, Option B: icon + tiny label). State is
+// carried by class (dot colour + offline slash), aria-label, and tooltip;
+// the visible caption stays "Gateway"/"Sense".
+function setHeaderStatus(el, state, label, detail) {
+  if (!el) return;
+  el.className = "hstat st-" + state;
+  el.setAttribute("aria-label", label);
+  el.title = detail || label;
+}
+function openSettingsCard(card) {
+  show("settings");
+  toggleSettingsCard(card, true);
+  const el = document.querySelector(`[data-card="${card}"]`);
+  if (el && el.scrollIntoView) el.scrollIntoView({behavior: "smooth", block: "start"});
+}
+$("gwPill").onclick = () => openSettingsCard("pvs");
+$("sensePill").onclick = () => openSettingsCard("sense");
 
 // tabs
 document.querySelectorAll("#tabs .tab").forEach(b => b.onclick = () => show(b.dataset.view));
@@ -46,7 +72,7 @@ function renderTabOrderEditor() {
     const i = parts[0], j = i + parts[1];
     if (j < 0 || j >= tabOrderEdit.length) return;
     const t = tabOrderEdit[i]; tabOrderEdit[i] = tabOrderEdit[j]; tabOrderEdit[j] = t;
-    renderTabOrderEditor();
+    renderTabOrderEditor(); refreshDirtyFlag();
   });
   // drag and drop reordering (the buttons above remain as an alternative)
   let dragIdx = null;
@@ -76,7 +102,7 @@ function renderTabOrderEditor() {
       if (dragIdx < to) to -= 1;
       tabOrderEdit.splice(to, 0, item);
       dragIdx = null;
-      renderTabOrderEditor();
+      renderTabOrderEditor(); refreshDirtyFlag();
     });
   });
 }
@@ -85,7 +111,6 @@ function show(view) {
   curView = view;
   document.querySelectorAll("#tabs .tab").forEach(b => b.classList.toggle("active", b.dataset.view === view));
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("hidden", v.id !== "view-" + view));
-  const sb = $("saveBar"); if (sb) sb.classList.toggle("hidden", view !== "settings");
   if (view === "history") refreshHistory();
   if (view === "devices") refreshDevices();
   if (view === "sense") refreshSense();
@@ -200,7 +225,8 @@ function drawChart(canvasId, seriesList) {
   const steps = [0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 50, 100];
   let maxV = steps.find(v => v >= rawMax) || Math.ceil(rawMax / 100) * 100;
   if (maxV <= 0) maxV = 1;
-  const L = 46, R = 10, T = 18, B = 24, ticks = 4;
+  const L = 46, R = 10, T = 18, ticks = 4;
+  const B = groups.some(g => g.sublabel) ? 38 : 24;
   const X = ts => L + (ts - t0) / Math.max(1, t1 - t0) * (c.width - L - R);
   const Y = v => c.height - B - v / maxV * (c.height - T - B);
   // y axis: gridlines + tick labels
@@ -231,7 +257,9 @@ function drawChart(canvasId, seriesList) {
   let lx = L + 4;
   for (const s of seriesList) {
     ctx.strokeStyle = s.color; ctx.lineWidth = 1.6; ctx.beginPath();
-    s.points.forEach((p, i) => { const x = X(p.ts), y = Y(Math.max(0, p[s.key] || 0)); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    let pen = false;
+    s.points.forEach(p => { const v = p[s.key]; if (v === null || v === undefined) { pen = false; return; }
+      const x = X(p.ts), y = Y(Math.max(0, v)); pen ? ctx.lineTo(x, y) : ctx.moveTo(x, y); pen = true; });
     ctx.stroke(); ctx.lineWidth = 1;
     ctx.fillStyle = s.color; ctx.fillText("— " + s.label, lx, 12);
     lx += ctx.measureText("— " + s.label).width + 18;
@@ -271,7 +299,8 @@ function drawBarChart(canvasId, groups) {
   const rawMax = Math.max(...vals);
   const steps = [1, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100];
   const maxV = steps.find(v => v >= rawMax) || Math.ceil(rawMax / 100) * 100;
-  const L = 46, R = 10, T = 18, B = 24, ticks = 4;
+  const L = 46, R = 10, T = 18, ticks = 4;
+  const B = groups.some(g => g.sublabel) ? 38 : 24;
   const plotW = c.width - L - R, plotH = c.height - T - B;
   const Y = v => c.height - B - v / maxV * plotH;
   for (let i = 0; i <= ticks; i++) {
@@ -302,11 +331,29 @@ function drawBarChart(canvasId, groups) {
       if (b.value !== null && b.value !== undefined) {
         ctx.fillStyle = b.color;
         ctx.fillRect(bx, Y(b.value), bw, Math.max(1.5, c.height - B - Y(b.value)));
+      } else if (b.missing) {
+        // Missing is not zero: dashed hatched placeholder on the axis.
+        const mh = 16, my = c.height - B - mh;
+        ctx.save();
+        ctx.strokeStyle = muted; ctx.globalAlpha = 0.75;
+        ctx.setLineDash([3, 3]); ctx.strokeRect(bx + 0.5, my + 0.5, bw - 1, mh - 1);
+        ctx.setLineDash([]); ctx.globalAlpha = 0.45;
+        ctx.beginPath();
+        for (let hx = bx - mh; hx < bx + bw; hx += 6) {
+          ctx.moveTo(Math.max(bx, hx), c.height - B);
+          ctx.lineTo(Math.min(bx + bw, hx + mh), my);
+        }
+        ctx.stroke(); ctx.restore();
       }
       bx += bw + 4;
     });
     ctx.fillStyle = muted; ctx.textAlign = "center";
-    ctx.fillText(g.label, gx + slot / 2, c.height - 8);
+    ctx.fillText(g.label, gx + slot / 2, c.height - (g.sublabel ? 22 : 8));
+    if (g.sublabel) {
+      ctx.globalAlpha = 0.85;
+      ctx.fillText(g.sublabel, gx + slot / 2, c.height - 8);
+      ctx.globalAlpha = 1;
+    }
     ctx.textAlign = "left";
   });
   chartGeom[canvasId] = {type: "bars", groups, L, R, T, B, W: c.width, H: c.height};
@@ -337,6 +384,152 @@ async function refreshStatus() {
   const s = await getJSON("/api/status");
   applyStatus(s);
 }
+// Instrument table (v2.9.11, Option C): one row per meter, columns
+// Solar | Home | Grid, value + thin capacity bar per cell. Replaces
+// the v2.9.7 proportional flow bars. PVS6 row always; Sense row only
+// when Sense is enabled in Settings (absent entirely when disabled;
+// muted + STALE-labelled when enabled but not reporting). Rows always
+// show each meter's own values, independent of the consumption-source
+// setting; Sense grid is calculated (solar - home) and labelled so.
+//
+// Capacity bars: every cell (solar, home and grid alike) is scaled to
+// the configured system capacity kW (Settings -> Connection), clamped
+// at 100%, so magnitudes compare across cells and meters. If no
+// capacity is configured, bars scale to the largest value on show.
+const SENSE_TABLE_STALE_S = 180;
+const TABLE_GAP_MIN_KW = 0.05;
+function meterModel(solarKw, homeKw, gridKw) {
+  // gridKw: dashboard convention, + exporting / - importing
+  if (solarKw === null || solarKw === undefined
+      || homeKw === null || homeKw === undefined
+      || gridKw === null || gridKw === undefined) return null;
+  const solar = Math.max(0, solarKw), home = Math.max(0, homeKw);
+  const gridIn = Math.max(0, -gridKw), gridOut = Math.max(0, gridKw);
+  const supply = solar + gridIn, demand = home + gridOut;
+  return {solar, home, gridIn, gridOut, supply, demand,
+          gap: Math.abs(supply - demand),
+          gapKind: supply > demand ? "unmetered load" : "unmetered supply",
+          dir: gridKw > 0.005 ? "out" : gridKw < -0.005 ? "in" : "balanced"};
+}
+function capPct(kw, capKw) {
+  if (!(capKw > 0) || kw === null || kw === undefined) return 0;
+  return Math.max(0, Math.min(100, kw / capKw * 100));
+}
+function paintMeterRow(prefix, model, capKw) {
+  const gridKw = model ? Math.max(model.gridIn, model.gridOut) : null;
+  const cells = [["Solar", model ? model.solar : null],
+                 ["Home", model ? model.home : null],
+                 ["Grid", gridKw]];
+  for (const [name, kw] of cells) {
+    const val = $(prefix + name + "Val"), bar = $(prefix + name + "Bar");
+    if (val) val.textContent = !model ? "—"
+      : name === "Grid" ? fmtKw(kw) + (model.dir === "balanced" ? "" : " " + model.dir)
+      : fmtKw(kw);
+    if (bar) bar.style.width = capPct(kw, capKw).toFixed(2) + "%";
+  }
+}
+function renderInstrumentTable(s) {
+  const pvsRow = $("pvsRow"), senseRow = $("senseRow"), note = $("instrumentNote");
+  if (!pvsRow || !senseRow) return;
+  const L = (s && s.live) || null;
+  const sn = (s && s.sense) || null;
+  const senseEnabled = sn ? (sn.enabled === undefined ? !!sn.configured : !!sn.enabled) : false;
+  // PVS6 meter's own values, whatever the consumption source is. When
+  // the gateway is down and solar comes via Sense fallback, the row
+  // shows last-known PVS6 values (or blanks), never Sense numbers.
+  const fallback = !!(L && L.pv_source === "sense");
+  const pvsSolar = !L ? null
+    : fallback ? (L.pvs_pv_kw !== undefined && L.pvs_pv_kw !== null ? L.pvs_pv_kw : null)
+    : L.pv_kw;
+  const pvsHome = L ? (L.pvs_home_kw !== undefined && L.pvs_home_kw !== null ? L.pvs_home_kw
+    : L.home_source !== "sense" ? L.home_kw : null) : null;
+  const pvsGrid = L ? (L.pvs_grid_kw !== undefined && L.pvs_grid_kw !== null ? L.pvs_grid_kw
+    : L.home_source !== "sense" && !fallback ? L.grid_kw : null) : null;
+  const pvsModel = meterModel(pvsSolar, pvsHome, pvsGrid);
+  const pvsLive = !!(s && s.connected) && !fallback;
+  pvsRow.classList.toggle("stale", !pvsLive);
+  const pvsTitle = $("pvsRowTitle"), pvsMeta = $("pvsRowMeta");
+  if (pvsTitle) pvsTitle.textContent = !L ? "PVS6"
+    : fallback ? "PVS6 · OFFLINE"
+    : L.pv_source === "pvs_ws" ? "PVS6 · LIVE" : "PVS6";
+  if (pvsMeta) pvsMeta.textContent = !L ? "waiting for data"
+    : fallback ? "last known · solar via Sense fallback"
+    : pvsLive ? (L.pv_source === "pvs_ws" ? "live stream" : "gentle polling")
+    : "last known";
+  // Sense meter's own values; grid is calculated (solar - home).
+  let senseModel = null, senseFresh = false;
+  if (senseEnabled) {
+    senseRow.classList.remove("hidden");
+    const senseAgeS = sn.ts ? Math.max(0, Date.now() / 1000 - sn.ts) : Infinity;
+    const hasVals = sn.home_w !== null && sn.home_w !== undefined
+      && sn.solar_w !== null && sn.solar_w !== undefined;
+    senseFresh = !!sn.ok && hasVals && senseAgeS <= SENSE_TABLE_STALE_S;
+    if (hasVals) {
+      const sSolar = Math.max(0, sn.solar_w) / 1000, sHome = sn.home_w / 1000;
+      senseModel = meterModel(sSolar, sHome, sSolar - sHome);
+    }
+    senseRow.classList.toggle("stale", !senseFresh);
+    const sTitle = $("senseRowTitle"), sMeta = $("senseRowMeta");
+    if (sTitle) sTitle.textContent = senseFresh
+      ? (sn.stream_state === "live" ? "SENSE · LIVE" : "SENSE")
+      : (sn.ts ? "SENSE · STALE " + ago(sn.ts).replace(" ago", "") : "SENSE · NO DATA");
+    if (sMeta) sMeta.textContent = senseFresh ? "grid calculated"
+      : sn.ts ? "last reported " + ago(sn.ts) + " · grid calculated" : "not reporting yet";
+  } else {
+    senseRow.classList.add("hidden");
+  }
+  let capKw = (typeof SYS_CAP_KW !== "undefined" && SYS_CAP_KW > 0) ? SYS_CAP_KW : 0;
+  if (!(capKw > 0)) {
+    const vals = [pvsModel, senseModel].filter(Boolean)
+      .flatMap(m => [m.solar, m.home, m.gridIn, m.gridOut]);
+    capKw = Math.max(...vals, 0.1);
+  }
+  paintMeterRow("pvs", pvsModel, capKw);
+  if (senseEnabled) paintMeterRow("sense", senseModel, capKw);
+  if (note) {
+    const bits = [];
+    if (pvsModel && pvsModel.gap > TABLE_GAP_MIN_KW)
+      bits.push(`PVS6 meters leave ${fmtKw(pvsModel.gap)} ${pvsModel.gapKind === "unmetered load" ? "of load unmetered" : "of supply unaccounted"} — its home metering under-reads.`);
+    if (pvsModel && senseModel && senseFresh) {
+      const dSolar = Math.abs(pvsModel.solar - senseModel.solar);
+      bits.push(dSolar <= 0.05
+        ? `Solar agrees between meters (${fmtKw(pvsModel.solar)} vs ${fmtKw(senseModel.solar)}); home reads ${fmtKw(pvsModel.home)} on PVS6 vs ${fmtKw(senseModel.home)} on Sense.`
+        : `Solar: PVS6 ${fmtKw(pvsModel.solar)} vs Sense ${fmtKw(senseModel.solar)}; home: ${fmtKw(pvsModel.home)} vs ${fmtKw(senseModel.home)}.`);
+    } else if (senseEnabled && !senseFresh) {
+      bits.push(sn.ts ? `Sense last reported ${ago(sn.ts)} — its row is not live.` : "Sense is enabled but has not reported yet.");
+    } else if (pvsModel && pvsModel.gap <= TABLE_GAP_MIN_KW) {
+      bits.push(pvsModel.dir === "out" ? `Solar is covering your home and exporting ${fmtKw(pvsModel.gridOut)} to the grid.`
+        : pvsModel.dir === "in" ? `The grid is supplying ${fmtKw(pvsModel.gridIn)} right now.`
+        : "Solar and grid are in balance right now.");
+    }
+    const snTop = ((sn && sn.devices_detail) || []).filter(d => d.on && d.watts > 1)
+      .sort((a, b) => b.watts - a.watts)[0];
+    if (snTop) bits.push(`Biggest load right now: ${snTop.name || "Unnamed device"} · ${Math.round(snTop.watts)} W (Sense).`);
+    note.textContent = bits.join(" ");
+  }
+}
+// Capacity bar (v2.9.12, Gauge A): slim track + big % replacing the
+// conic-gradient gauge disc. Same calculation as the disc: live solar
+// (L.pv_kw, which is Sense fallback solar when the gateway is down)
+// over configured system capacity, clamped 0-100. Capacity unset
+// keeps the disc's denominator fallback (max(pv, 0.1) kW), so the
+// bar reads 100% while producing until a system size is set.
+function capacityBarModel(pvKw, capKw) {
+  const pv = Math.max(0, pvKw || 0);
+  const denom = capKw > 0 ? capKw : Math.max(pv, 0.1);
+  const pct = Math.max(0, Math.min(100, pv / denom * 100));
+  return {pct, label: pct.toFixed(pct < 10 ? 1 : 0) + "%"};
+}
+function renderCapacityBar(L) {
+  const val = $("capBarVal"), fill = $("capBarFill"), meta = $("capBarMeta");
+  if (!val || !fill || !L) return;
+  const m = capacityBarModel(L.pv_kw,
+    (typeof SYS_CAP_KW !== "undefined" && SYS_CAP_KW > 0) ? SYS_CAP_KW : 0);
+  val.textContent = m.label;
+  fill.style.width = m.pct.toFixed(1) + "%";
+  if (meta) meta.textContent = L.pv_source === "sense"
+    ? "solar via Sense fallback" : "";
+}
 async function applyStatus(s) {
   window._lastStatus = s;
   SYS_CAP_KW = (s.system && s.system.capacity_kw) || 0;
@@ -346,20 +539,20 @@ async function applyStatus(s) {
   const L = s.live; lastLive = L;
   const pill = $("gwPill");
   if (!s.configured) {
-    pill.textContent = "Gateway: not set up"; pill.className = "pill off";
+    setHeaderStatus(pill, "off", "Gateway: not set up");
     $("setupCard").classList.remove("hidden");
     if (s.host) $("setupHost").value = s.host;
   } else {
     $("setupCard").classList.add("hidden");
-    pill.textContent = s.connected ? "Gateway: online" : "Gateway: offline";
-    pill.className = "pill " + (s.connected ? "on" : "warn");
+    setHeaderStatus(pill, s.connected ? "on" : "warn",
+      s.connected ? "Gateway: online" : "Gateway: offline");
   }
   const sp = $("sensePill");
   if (sp) {
     const sn = s.sense || {};
-    if (!sn.configured) { sp.textContent = "Sense: not set up"; sp.className = "pill off"; sp.title = "Add your Sense account in Settings"; }
-    else if (sn.ok) { sp.textContent = "Sense: connected"; sp.className = "pill on"; sp.title = "Sense updated " + ago(sn.ts); }
-    else { sp.textContent = "Sense: offline"; sp.className = "pill warn"; sp.title = sn.error || "Sense is not responding"; }
+    if (!sn.configured) setHeaderStatus(sp, "off", "Sense: not set up", "Add your Sense account in Settings");
+    else if (sn.ok) setHeaderStatus(sp, "on", "Sense: connected", "Sense updated " + ago(sn.ts));
+    else setHeaderStatus(sp, "warn", "Sense: offline", sn.error || "Sense is not responding");
   }
   // banners
   const alerts = s.alerts || [];
@@ -391,9 +584,9 @@ async function applyStatus(s) {
       : "Sense status: " + (s.sense.error || s.sense.stream_error || "not connected");
   }
   const pn = $("pollNote");
-  if (pn) pn.textContent = s.stream_clients
-    ? "⚡ Streaming is active for Sense. PVS6 polling stays gentle: livedata at most every 15 minutes, device list hourly."
-    : "PVS6 polling stays gentle even while this dashboard is open: livedata at most every 15 minutes, device list hourly. Sense still streams live.";
+  if (pn) pn.textContent = "PVS6 polling stays gentle even while this dashboard is open: livedata at most every 15 minutes, device list hourly — that 15-minute cap wins over a faster interval here; a slower one still applies. Sense still streams live.";
+  updateSettingsChips({gateway: s.connected, sense: s.sense, forecast: s.forecast_set});
+  renderInstrumentTable(s);
   if (!L) return;
   // overview (each value is displayed once per view — see the fusion panel, header, and today strip)
   $("hdPv").textContent = fmtKw(L.pv_kw);
@@ -404,32 +597,7 @@ async function applyStatus(s) {
     : (L.pv_source === "sense"
       ? (L.home_source === "sense" ? "Gateway is not answering — solar and home readings are from Sense; panel data is last known." : "Gateway is not answering — solar reading is from Sense; panel data is last known.")
       : "Gateway is not answering right now — last known values shown.");
-  const capDenom = SYS_CAP_KW > 0 ? SYS_CAP_KW : Math.max(L.pv_kw || 0, 0.1);
-  const pct = Math.max(0, Math.min(100, (L.pv_kw / capDenom) * 100));
-  $("gauge").style.setProperty("--p", pct.toFixed(1));
-  $("gaugeVal").textContent = pct.toFixed(pct < 10 ? 1 : 0) + "%";
-  document.querySelectorAll(".fv-solar").forEach(e => e.textContent = fmtKw(L.pv_kw));
-  document.querySelectorAll(".fv-home").forEach(e => e.textContent = fmtKw(L.home_kw));
-  document.querySelectorAll(".fv-grid").forEach(e => e.textContent = fmtKw(Math.abs(L.grid_kw)));
-  const senseSrc = (s.sense && s.sense.stream_state) === "live" ? "SENSE · LIVE" : "SENSE";
-  const fss = $("fSolarSrc");
-  if (fss) fss.textContent = L.pv_source === "sense" ? senseSrc : "PVS6";
-  const fhs = $("fHomeSrc");
-  if (fhs) fhs.textContent = L.home_source === "sense" ? senseSrc : L.home_source === "unavailable" ? "—" : "PVS6";
-  const fgs = $("fGridSrc");
-  if (fgs) fgs.textContent = (L.home_source === "sense" || L.pv_source === "sense") ? "CALCULATED" : "PVS6 METER";
-  document.querySelectorAll(".flowSvg").forEach(svg => {
-    svg.classList.toggle("solar-on", L.pv_kw > 0.02);
-    svg.classList.toggle("grid-on", Math.abs(L.grid_kw) > 0.02);
-    svg.classList.toggle("exporting", L.grid_dir === "exporting");
-  });
-  const snTop = ((s.sense && s.sense.devices_detail) || []).filter(d => d.on && d.watts > 1).sort((a, b) => b.watts - a.watts)[0];
-  const escName = (t) => String(t).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-  document.querySelectorAll(".flowNote").forEach(e => e.innerHTML =
-    (L.grid_dir === "exporting" ? `Solar is covering your home and exporting ${fmtKw(L.grid_kw)} to the grid.` :
-    L.grid_dir === "importing" ? `The grid is supplying ${fmtKw(Math.abs(L.grid_kw))} right now.` :
-    "Solar and grid are in balance right now.") +
-    (snTop ? `<br>Biggest load right now: ${escName(snTop.name || "Unnamed device")}<br>Usage: ${Math.round(snTop.watts)} W (Sense)` : ""));
+  renderCapacityBar(L);
   $("ovLifetime").textContent = fmtKwh(L.pv_lifetime_kwh);
   const producing = (L.panels || []).filter(p => p.power_w > 5);
   const topPanel = (L.panels || []).slice().sort((a, b) => b.power_w - a.power_w)[0];
@@ -438,7 +606,7 @@ async function applyStatus(s) {
   $("ovGwCard").textContent = s.connected ? "Online" : "Offline";
   $("ovGwSub").textContent = `updated ${ago(s.last_success)} · ${s.last_latency_ms ?? "—"} ms · ${s.poll_count} polls`;
   // live view
-  $("lvPv").textContent = fmtKw(L.pv_kw); $("lvPvLife").textContent = (L.pv_source === "sense" ? "via Sense fallback · " : "via PVS6 · ") + fmtKwh(L.pv_lifetime_kwh) + " lifetime";
+  $("lvPv").textContent = fmtKw(L.pv_kw); $("lvPvLife").textContent = (L.pv_source === "sense" ? "via Sense fallback · " : L.pv_source === "pvs_ws" ? "via PVS6 live stream · " : "via PVS6 · ") + fmtKwh(L.pv_lifetime_kwh) + " lifetime";
   $("lvHome").textContent = fmtKw(L.home_kw);
   $("lvHomeLife").textContent = fmtKwh(L.home_lifetime_kwh) + " lifetime · " +
     (L.home_source === "sense" ? `via Sense (PVS6 reads ${fmtKw(L.pvs_home_kw)})` : "via PVS6");
@@ -510,43 +678,129 @@ async function refreshHistory() {
     h.daily.map(d => `<tr><td>${d.date}</td><td>${d.generated_kwh} kWh</td><td>${d.consumed_kwh} kWh</td><td>${fmtKw(d.peak_kw)}</td></tr>`).join("") + `</table>`;
 }
 
+// Forecast-vs-actual gap labelling (v2.9.16): missing is not zero, and
+// a missing forecast is only "predates tracking" when its date is
+// before the first recorded forecast capture.  Pure helpers so the
+// caption/group logic is stub-testable.
+function fvaActualStatus(r) {
+  if (r.actual_status) return r.actual_status;
+  if (r.actual_kwh === null || r.actual_kwh === undefined) return "missing";
+  return r.today ? "partial" : "complete";
+}
+function fvaForecastReason(r, trackingSince) {
+  if (r.forecast_kwh !== null && r.forecast_kwh !== undefined) return null;
+  if (r.forecast_missing_reason) return r.forecast_missing_reason;
+  return (trackingSince && r.date < trackingSince)
+    ? "predates_tracking" : "not_recorded";
+}
+function fvaCaption(rows, trackingSince) {
+  const n = rows.length;
+  const done = rows.filter(r => !r.today && r.forecast_kwh > 0 &&
+    fvaActualStatus(r) === "complete" &&
+    r.actual_kwh !== null && r.actual_kwh !== undefined);
+  const predate = rows.filter(r =>
+    fvaForecastReason(r, trackingSince) === "predates_tracking").length;
+  const noForecast = rows.filter(r =>
+    fvaForecastReason(r, trackingSince) === "not_recorded").length;
+  const noActual = rows.filter(r => fvaActualStatus(r) === "missing").length;
+  const partial = rows.filter(r => !r.today &&
+    fvaActualStatus(r) === "partial").length;
+  const provisional = rows.filter(r =>
+    (r.actual_source || "").includes("sense_backfill")).length;
+  let note = "";
+  if (done.length) {
+    const mae = done.reduce((a, r) =>
+      a + Math.abs(r.actual_kwh - r.forecast_kwh) / r.forecast_kwh, 0)
+      / done.length * 100;
+    note += `Accuracy over ${done.length} completed day${done.length > 1 ? "s" : ""} ` +
+      `with both a recorded forecast and a complete actual: production ` +
+      `differed from forecast by about ${mae.toFixed(0)}% on average` +
+      (done.length < 3 ? " (small sample — treat as indicative only)" : "") + ". ";
+  } else {
+    note += "No completed day yet has both a recorded forecast and a " +
+      "complete actual, so there is no accuracy figure to show. ";
+  }
+  note += "Each day is graded against its day-ahead forecast when one " +
+    "was captured, otherwise the earliest forecast from that morning. ";
+  const gaps = [];
+  if (predate) {
+    const since = trackingSince
+      ? new Date(trackingSince + "T12:00:00")
+          .toLocaleDateString([], {month: "long", day: "numeric"})
+      : "tracking began";
+    gaps.push(`${predate} of these ${n} days predate forecast recording ` +
+      `(began ${since}) and show actuals only`);
+  }
+  if (noForecast)
+    gaps.push(`${noForecast} day${noForecast > 1 ? "s have" : " has"} no ` +
+      `recorded forecast (dashboard off or forecast not captured)`);
+  if (noActual)
+    gaps.push(`${noActual} day${noActual > 1 ? "s have" : " has"} no ` +
+      `recorded production actual — shown as “no data”, not zero; ` +
+      `backfilled production will fill ${noActual > 1 ? "them" : "it"} in`);
+  if (partial)
+    gaps.push(`${partial} actual${partial > 1 ? "s are" : " is"} partial ` +
+      `(dashboard off for part of the day) and excluded from accuracy`);
+  if (provisional)
+    gaps.push(`${provisional} actual${provisional > 1 ? "s include" : " includes"} ` +
+      `provisional Sense-backfilled production (SunStrong will supersede it)`);
+  note += gaps.length ? gaps.join("; ") + "."
+    : `All ${n} days have a recorded forecast and a complete actual.`;
+  return note;
+}
+function fvaGroup(r, trackingSince) {
+  const dt = new Date(r.date + "T12:00:00");
+  const aStatus = fvaActualStatus(r);
+  const fReason = fvaForecastReason(r, trackingSince);
+  const hasFc = r.forecast_kwh !== null && r.forecast_kwh !== undefined;
+  let tipExtra = "";
+  if (hasFc && r.forecast_kwh > 0 && aStatus !== "missing" &&
+      r.actual_kwh !== null && r.actual_kwh !== undefined) {
+    const diff = Math.round((r.actual_kwh - r.forecast_kwh) / r.forecast_kwh * 100);
+    const signed = `${diff >= 0 ? "+" : ""}${diff}%`;
+    tipExtra = r.today
+      ? `actual so far is ${signed} vs the full-day forecast`
+      : aStatus === "partial"
+        ? `partial actual is ${signed} vs forecast — not graded`
+        : `actual ${signed} vs forecast`;
+  } else if (aStatus === "missing") {
+    tipExtra = "no recorded production actual for this day (dashboard off; backfill pending)";
+  } else if (fReason === "predates_tracking") {
+    tipExtra = "before forecast recording began — actual only";
+  } else if (!hasFc) {
+    tipExtra = "no forecast was recorded for this day (dashboard off or not captured)";
+  }
+  if ((r.actual_source || "").includes("sense_backfill") && aStatus !== "missing")
+    tipExtra += (tipExtra ? " · " : "") +
+      "actual includes provisional Sense-backfilled production";
+  const sublabel = aStatus === "missing" ? "no data"
+    : r.today ? "so far"
+    : aStatus === "partial" ? "partial" : "";
+  return {
+    label: dt.toLocaleDateString([], {weekday: "short"}) + " " + dt.getDate(),
+    sublabel,
+    tipTitle: dt.toLocaleDateString([], {weekday: "long", month: "long", day: "numeric"})
+      + (r.today ? " · today (actual so far)"
+         : aStatus === "partial" ? " · partial actual"
+         : aStatus === "missing" ? " · no actual data" : ""),
+    tipExtra,
+    bars: [
+      {label: "forecast", color: "#a78bfa", value: hasFc ? r.forecast_kwh : null,
+       missing: !hasFc},
+      {label: aStatus === "partial" ? (r.today ? "actual so far" : "actual (partial)") : "actual",
+       color: "#e8a020",
+       value: aStatus === "missing" ? null : r.actual_kwh,
+       missing: aStatus === "missing"},
+    ],
+  };
+}
 async function refreshFva() {
   let d;
   try { d = await getJSON("/api/forecast-actual"); } catch (e) { return; }
   const rows = (d && d.rows) || [];
-  const groups = rows.map(r => {
-    const dt = new Date(r.date + "T12:00:00");
-    let tipExtra = "";
-    if (r.forecast_kwh !== null && r.forecast_kwh !== undefined && r.actual_kwh !== null && r.actual_kwh !== undefined && r.forecast_kwh > 0) {
-      const diff = Math.round((r.actual_kwh - r.forecast_kwh) / r.forecast_kwh * 100);
-      tipExtra = r.today ? `so far ${diff >= 0 ? "+" : ""}${diff}% vs the full-day forecast` : `actual ${diff >= 0 ? "+" : ""}${diff}% vs forecast`;
-    } else if (r.forecast_kwh === null || r.forecast_kwh === undefined) {
-      tipExtra = "no forecast was recorded for this day";
-    }
-    return {
-      label: dt.toLocaleDateString([], {weekday: "short"}) + " " + dt.getDate(),
-      tipTitle: dt.toLocaleDateString([], {weekday: "long", month: "long", day: "numeric"}) + (r.today ? " · today (actual so far)" : ""),
-      tipExtra,
-      bars: [{label: "forecast", color: "#a78bfa", value: r.forecast_kwh},
-             {label: "actual", color: "#e8a020", value: r.actual_kwh}],
-    };
-  });
-  drawBarChart("fvaChart", groups);
-  const done = rows.filter(r => !r.today && r.forecast_kwh > 0 && r.actual_kwh !== null && r.actual_kwh !== undefined);
-  const missing = rows.filter(r => r.forecast_kwh === null || r.forecast_kwh === undefined).length;
-  let note = "";
-  if (done.length) {
-    const mae = done.reduce((a, r) => a + Math.abs(r.actual_kwh - r.forecast_kwh) / r.forecast_kwh, 0) / done.length * 100;
-    note += `Over the ${done.length} completed day${done.length > 1 ? "s" : ""} with a recorded forecast, production landed within about ${mae.toFixed(0)}% of the forecast on average. `;
-  }
-  note += "Each day is graded against its day-ahead forecast when one was captured, otherwise the earliest forecast from that morning. ";
-  if (missing) {
-    const since = d.tracking_since ? new Date(d.tracking_since + "T12:00:00").toLocaleDateString([], {month: "long", day: "numeric"}) : "today";
-    note += `Forecast recording began ${since} — ${missing} of these 10 days predate it and show actuals only; the comparison fills in day by day from here.`;
-  } else {
-    note += "All 10 days have a recorded forecast.";
-  }
-  const el = $("fvaNote"); if (el) el.textContent = note;
+  drawBarChart("fvaChart", rows.map(r => fvaGroup(r, d.tracking_since)));
+  const el = $("fvaNote");
+  if (el) el.textContent = fvaCaption(rows, d.tracking_since);
 }
 document.querySelectorAll("#periodSeg button").forEach(b => b.onclick = () => {
   period = b.dataset.period;
@@ -610,12 +864,12 @@ function renderRail() {
   $("railTitle").textContent = m.t;
   $("railRows").innerHTML = m.rows.map(r => `<div class="rail-row"><span>${r[0]}</span><b>${r[1]}</b></div>`).join("");
 }
-document.querySelectorAll(".fnode").forEach(g => {
-  const set = () => { railMode = g.dataset.node; renderRail(); document.querySelectorAll(".fnode").forEach(x => x.classList.toggle("hot", x === g)); };
+document.querySelectorAll(".fnode, .it-cell[data-node]").forEach(g => {
+  const set = () => { railMode = g.dataset.node; renderRail(); document.querySelectorAll(".fnode, .it-cell[data-node]").forEach(x => x.classList.toggle("hot", x === g)); };
   g.addEventListener("mouseenter", set);
   g.addEventListener("click", set);
 });
-{ const fc = $("fusionCard"); if (fc) fc.addEventListener("mouseleave", () => { railMode = "today"; renderRail(); document.querySelectorAll(".fnode").forEach(x => x.classList.remove("hot")); }); }
+{ const fc = $("fusionCard"); if (fc) fc.addEventListener("mouseleave", () => { railMode = "today"; renderRail(); document.querySelectorAll(".fnode, .it-cell[data-node]").forEach(x => x.classList.remove("hot")); }); }
 
 let fcDaySel = "today", fcData = null, fcFetched = 0, fcActual = [];
 async function refreshForecast() {
@@ -623,6 +877,31 @@ async function refreshForecast() {
   try { const h = await getJSON("/api/history?period=day"); fcActual = h.series || []; } catch (e) {}
   renderForecast();
   renderOvForecast();
+}
+function fcClock(ts) {
+  return ts ? new Date(ts * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}) : "—";
+}
+function fcSourceNote(f) {
+  const where = f.place || f.zip || "your ZIP";
+  if (f.source === "open_meteo_estimate" || f.estimate) {
+    return `Estimate from Open-Meteo radiation for ${where} — Forecast.Solar is unavailable right now, so treat these daily totals as rougher than usual · updated ${fcClock(f.fetched)}.`;
+  }
+  if (f.stale) {
+    const retry = f.retry_after ? `; retrying after ${fcClock(f.retry_after)}` : "";
+    return `Forecast by Forecast.Solar for ${where} · showing the last successful forecast from ${fcClock(f.fetched)} (refresh failed${retry}).`;
+  }
+  return `Forecast by Forecast.Solar for ${where} · last updated ${fcClock(f.fetched)}.`;
+}
+function fcPeakSub(day, produced) {
+  if (!day) return "—";
+  const bits = [];
+  if (day.peak_w !== null && day.peak_w !== undefined) {
+    bits.push(`peak ${fmtKw(day.peak_w / 1000)} at ${day.peak_ts ? new Date(day.peak_ts * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}) : "—"}`);
+  } else {
+    bits.push("daily estimate");
+  }
+  if (produced !== null && produced !== undefined) bits.push(`produced so far ${fmtKwh(produced, 2)}`);
+  return bits.join(" · ");
 }
 function renderOvForecast() {
   const strip = $("fcStrip");
@@ -647,12 +926,12 @@ function renderOvForecast() {
   $("fsToday").textContent = today ? fmtKwh(today.total_kwh, 2) : "—";
   const pct = (today && produced !== null && today.total_kwh > 0) ? Math.min(100, Math.round(produced / today.total_kwh * 100)) : 0;
   $("fsBar").style.width = pct + "%";
-  $("fsTodaySub").textContent = today ? (produced !== null ? `produced so far ${fmtKwh(produced, 2)} · ${pct}% of expected` : `peak ${fmtKw(today.peak_w / 1000)} at ${timeOf(today.peak_ts)}`) : "—";
+  $("fsTodaySub").textContent = today ? (produced !== null ? `produced so far ${fmtKwh(produced, 2)} · ${pct}% of expected` : fcPeakSub(today, null)) : "—";
   $("fsNow").textContent = (f.expected_now_w !== null && f.expected_now_w !== undefined) ? fmtKw(f.expected_now_w / 1000) : "—";
-  $("fsNowSub").textContent = lastLive ? `actual now ${fmtKw(lastLive.pv_kw)}` : "—";
+  $("fsNowSub").textContent = lastLive ? `actual now ${fmtKw(lastLive.pv_kw)}` : (f.estimate ? "not estimated hourly" : "—");
   $("fsTmrw").textContent = tmrw ? fmtKwh(tmrw.total_kwh, 2) : "—";
-  $("fsTmrwSub").textContent = tmrw ? `peak ${fmtKw(tmrw.peak_w / 1000)} at ${timeOf(tmrw.peak_ts)}` : "—";
-  $("fsNote").textContent = `Forecast by Forecast.Solar for ${f.place || f.zip}` + (f.stale ? " · showing the last successful forecast (refresh failed)" : "") + ".";
+  $("fsTmrwSub").textContent = fcPeakSub(tmrw, null);
+  $("fsNote").textContent = fcSourceNote(f);
 }
 function renderForecast() {
   const f = fcData;
@@ -664,6 +943,7 @@ function renderForecast() {
     $("fcTodaySub").textContent = f.message || "Forecast unavailable.";
     $("fcTmrwSub").textContent = "—"; $("fcNowSub").textContent = "—";
     $("fcHours").innerHTML = "";
+    if ($("fcNote")) $("fcNote").textContent = f.message || "Forecast unavailable.";
     $("fcChartCard").classList.remove("hidden"); $("fcHoursCard").classList.remove("hidden"); $("fcBarsCard").classList.add("hidden");
     drawChart("fcChart", [{label: "expected", color: "#a78bfa", labelX: 36, key: "pv_kw", points: []}]);
     return;
@@ -673,11 +953,11 @@ function renderForecast() {
   const today = days[ti], tmrw = days[ti + 1];
   const produced = window._daySummary ? window._daySummary.generated_kwh : null;
   $("fcToday").textContent = today ? fmtKwh(today.total_kwh, 2) : "—";
-  $("fcTodaySub").textContent = today ? `peak ${fmtKw(today.peak_w / 1000)} at ${timeOf(today.peak_ts)}` + (produced !== null ? ` · produced so far ${fmtKwh(produced, 2)}` : "") : "—";
+  $("fcTodaySub").textContent = fcPeakSub(today, produced);
   $("fcTmrw").textContent = tmrw ? fmtKwh(tmrw.total_kwh, 2) : "—";
-  $("fcTmrwSub").textContent = tmrw ? `peak ${fmtKw(tmrw.peak_w / 1000)} at ${timeOf(tmrw.peak_ts)}` : "—";
+  $("fcTmrwSub").textContent = fcPeakSub(tmrw, null);
   $("fcNow").textContent = f.expected_now_w !== null && f.expected_now_w !== undefined ? fmtKw(f.expected_now_w / 1000) : "—";
-  $("fcNowSub").textContent = lastLive ? `actual now ${fmtKw(lastLive.pv_kw)}` : "—";
+  $("fcNowSub").textContent = lastLive ? `actual now ${fmtKw(lastLive.pv_kw)}` : (f.estimate ? "daily estimate only — no hourly curve" : "—");
   $("fcRemain").textContent = f.remaining_today_kwh !== null && f.remaining_today_kwh !== undefined ? fmtKwh(f.remaining_today_kwh, 2) : "—";
   const mode = fcDaySel;
   $("fcChartCard").classList.toggle("hidden", mode !== "today");
@@ -685,17 +965,18 @@ function renderForecast() {
   $("fcBarsCard").classList.toggle("hidden", mode === "today");
   if (mode === "today") {
     const day = today;
-    $("fcChartTitle").textContent = day ? `Today (${f.place || f.zip}) — expected production` : "Forecast";
+    $("fcChartTitle").textContent = day ? `Today (${f.place || f.zip}) — ${f.estimate ? "estimated production (Open-Meteo)" : "expected production"}` : "Forecast";
     const pts = day ? day.points.map(p => ({ts: p.ts, pv_kw: p.w / 1000})) : [];
     const series = [{label: "expected", color: "#a78bfa", labelX: 36, key: "pv_kw", points: pts}];
     if (fcActual.length) series.push({label: "actual", color: "#e8a020", labelX: 106, key: "pv_kw", points: fcActual});
     drawChart("fcChart", series);
-    $("fcHours").innerHTML = day ? `<table><tr><th>Time</th><th>Expected power</th><th>Energy</th></tr>` +
-      day.points.filter(p => p.w > 0).map(p => `<tr><td>${timeOf(p.ts)}</td><td>${fmtKw(p.w / 1000)}</td><td>${p.wh !== null && p.wh !== undefined ? fmtKwh(p.wh / 1000, 2) : "—"}</td></tr>`).join("") + `</table>` : "";
+    $("fcHours").innerHTML = (day && day.points && day.points.length) ? `<table><tr><th>Time</th><th>Expected power</th><th>Energy</th></tr>` +
+      day.points.filter(p => p.w > 0).map(p => `<tr><td>${timeOf(p.ts)}</td><td>${fmtKw(p.w / 1000)}</td><td>${p.wh !== null && p.wh !== undefined ? fmtKwh(p.wh / 1000, 2) : "—"}</td></tr>`).join("") + `</table>`
+      : `<p class="note">No hour-by-hour curve for a daily estimate — today\'s total above is the estimate.</p>`;
   } else {
     renderFcBars(f, mode, tStr);
   }
-  if (f.stale) $("fcTodaySub").textContent += " · showing the last successful forecast (refresh failed)";
+  if ($("fcNote")) $("fcNote").textContent = fcSourceNote(f) + " Weather-based, so treat it as a good estimate, not a promise.";
 }
 function fcBarRow(label, kwh, maxKwh, color, tag) {
   const pct = kwh ? Math.max(2, Math.round(kwh / maxKwh * 100)) : 0;
@@ -709,14 +990,16 @@ function renderFcBars(f, mode, tStr) {
   if (mode === "week") {
     $("fcBarsTitle").textContent = "This week — expected production by day";
     const wk = f.week || [];
-    if (!wk.length) { $("fcBars").innerHTML = `<p class="note">Week estimate unavailable right now — the radiation forecast service didn't answer. Today and tomorrow above are still live.</p>`; $("fcBarsNote").textContent = ""; return; }
+    if (!wk.length) { $("fcBars").innerHTML = `<p class="note">Week estimate unavailable right now — the radiation forecast service didn't answer. Today and tomorrow above are still shown.</p>`; $("fcBarsNote").textContent = ""; return; }
     const mx = Math.max(...wk.map(d => d.kwh || 0), 1);
     $("fcBars").innerHTML = wk.map(d => fcBarRow(
       dayLabel(d.date, {weekday: "short", month: "short", day: "numeric"}) + (d.date === tStr ? " · today" : ""),
       d.kwh, mx, d.source === "solar" ? "#a78bfa" : "rgba(167,139,250,.45)",
       d.source === "solar" ? "" : "est.")).join("");
     const tot = wk.reduce((a, d) => a + (d.kwh || 0), 0);
-    $("fcBarsNote").textContent = `Week total ≈ ${fmtKwh(tot, 1)}. Today and tomorrow are Forecast.Solar's own estimates; later days are estimated from Open-Meteo's radiation forecast for your ZIP with a typical system efficiency applied — expect those to be rougher.`;
+    $("fcBarsNote").textContent = f.estimate
+      ? `Week total ≈ ${fmtKwh(tot, 1)}. Every day here is estimated from Open-Meteo's radiation forecast for your ZIP with a typical system efficiency applied, because Forecast.Solar is unavailable — expect these to be rougher.`
+      : `Week total ≈ ${fmtKwh(tot, 1)}. Today and tomorrow are Forecast.Solar's own estimates; later days are estimated from Open-Meteo's radiation forecast for your ZIP with a typical system efficiency applied — expect those to be rougher.`;
     return;
   }
   $("fcBarsTitle").textContent = "This month — actual + expected production by day";
@@ -728,7 +1011,7 @@ function renderFcBars(f, mode, tStr) {
     dayLabel(d.date, {month: "short", day: "numeric"}) + (d.date === tStr ? " · today" : ""),
     d.kwh, mx, colors[d.kind] || "#a78bfa",
     d.kind === "typical" ? "typical" : d.kind === "estimate" ? "est." : "")).join("");
-  $("fcBarsNote").textContent = `Month total ≈ ${fmtKwh(mo.total_kwh, 1)} — actual so far ${fmtKwh(mo.actual_kwh, 1)} (amber, from your history) + forecast ${fmtKwh(mo.forecast_kwh, 1)} (violet) + ${fmtKwh(mo.typical_kwh, 1)} for days past the 16-day weather horizon, filled with a typical day (gray) — those are placeholders, not forecasts.`;
+  $("fcBarsNote").textContent = `Month total ≈ ${fmtKwh(mo.total_kwh, 1)} — actual so far ${fmtKwh(mo.actual_kwh, 1)} (amber, from your history) + ${f.estimate ? "Open-Meteo estimate" : "forecast"} ${fmtKwh(mo.forecast_kwh, 1)} (violet) + ${fmtKwh(mo.typical_kwh, 1)} for days past the 16-day weather horizon, filled with a typical day (gray) — those are placeholders, not forecasts.`;
 }
 
 let snExtra = {peakW: null, peakTs: null, pvsTodayKwh: null};
@@ -776,7 +1059,7 @@ function renderSense(s) {
   $("snCosts").innerHTML = names.length ? `<table><tr><th>Appliance</th><th>Now</th><th>Today</th><th>Week</th><th>Month</th><th>Cycle</th><th>Month cost</th></tr>` +
     names.sort((a, b) => (per[b].month || 0) - (per[a].month || 0)).map(nm => { const r = per[nm]; return `<tr><td>${nm}</td><td>${nowMap[nm] ?? "—"}</td><td>${r.day ?? "—"} kWh</td><td>${r.week ?? "—"}</td><td>${r.month ?? "—"}</td><td>${r.cycle ?? "—"}</td><td>${rate && r.month ? "$" + (r.month * rate).toFixed(2) : "—"}</td></tr>`; }).join("") + `</table>` +
     ((n.daily_usage_kwh !== null && n.daily_usage_kwh !== undefined) ? `<p class="note">Sense totals today: ${n.daily_usage_kwh} kWh used${n.daily_production_kwh ? ` · ${n.daily_production_kwh} kWh solar (Sense)` : ""}</p>` : "")
-    : `<p class="sub">Costs appear after Sense trend data loads. Set your $/kWh rate in Settings → Billing &amp; costs.</p>`;
+    : `<p class="sub">Costs appear after Sense trend data loads. Set your $/kWh rate in Settings → Preferences card.</p>`;
   const cyc = (n.periods || {}).cycle || {};
   const fixed = (n.billing && n.billing.fixed_charges_usd) || 0;
   const startDay = Math.min(28, Math.max(1, (n.billing && n.billing.cycle_start_day) || 1));
@@ -791,7 +1074,7 @@ function renderSense(s) {
     $("snBill").innerHTML = `<p class="sub">Cycle started ${cs.toLocaleDateString()} · day ${elapsed} of ${totalDays}</p>` +
       `<p><b>${cyc.consumption} kWh</b> used so far (Sense) · estimated bill so far <b>$${(cyc.consumption * rate + fixed).toFixed(2)}</b> <span class="sub">(energy $${(cyc.consumption * rate).toFixed(2)} + fixed $${fixed.toFixed(2)})</span></p>` +
       `<p class="sub">Projected: ≈ ${proj.toFixed(0)} kWh by cycle end → ≈ <b>$${(proj * rate + fixed).toFixed(2)}</b>. Assumes the rest of the cycle looks like the days so far; doesn't model net-metering rollover credits.</p>`;
-  } else $("snBill").innerHTML = `<p class="sub">Billing cycle data appears after Sense trend data loads (and needs a $/kWh rate in Settings → Billing &amp; costs).</p>`;
+  } else $("snBill").innerHTML = `<p class="sub">Billing cycle data appears after Sense trend data loads (and needs a $/kWh rate in Settings → Preferences card).</p>`;
   const P = n.periods || {};
   const prow = (lbl, r) => r ? `<tr><td>${lbl}</td><td>${r.consumption ?? "—"}</td><td>${r.from_grid ?? "—"}</td><td>${r.to_grid ?? "—"}</td><td>${r.solar_powered !== null && r.solar_powered !== undefined ? Number(r.solar_powered).toFixed(0) + "%" : "—"}</td></tr>` : "";
   $("snGrid").innerHTML = (P.day || P.week || P.month) ? `<table><tr><th>Period</th><th>Used (kWh)</th><th>From grid</th><th>To grid</th><th>Solar powered</th></tr>` + prow("Today", P.day) + prow("Week", P.week) + prow("Month", P.month) + prow("Cycle", P.cycle) + `</table>` : `<p class="sub">Sense grid accounting appears after trend data loads (the full picture needs Sense solar CTs).</p>`;
@@ -997,7 +1280,8 @@ $("testBtn").onclick = async () => {
   $("liveMsg").textContent = d.ok ? `Gateway OK — ${d.panels} panels, ${d.latency_ms} ms` : ("Gateway test failed: " + (d.error || ""));
 };
 $("sTest").onclick = async () => {
-  $("sTestMsg").textContent = "Testing…";
+  $("sTestMsg").textContent = "Saving the gateway card, then testing…";
+  await saveCardInternal("pvs");
   const d = await postJSON("/api/test");
   $("sTestMsg").textContent = d.ok ? `OK — ${d.panels} panels in ${d.latency_ms} ms` : ("Failed: " + (d.error || ""));
 };
@@ -1015,10 +1299,158 @@ $("setupTest").onclick = async () => {
   $("setupMsg").textContent = d.ok ? `Gateway test OK — ${d.panels} panels, ${d.latency_ms} ms` : ("Gateway test failed: " + (d.error || ""));
 };
 
+
+// ---- Settings status cards (v2.9.18, Option C): five cards, status pill +
+// ---- one-line summary, Configure expands in place, per-card Save.
+// ---- Config keys unchanged; each card posts only its own fields and the
+// ---- server deep-merges (blank secrets keep saved values). ----
+const SET_CARDS = ["pvs", "sense", "backfill", "forecast", "preferences"];
+let cardSnapshots = {};
+function cardBody(card) {
+  const b = collectSettingsBody();
+  if (card === "pvs") return {host: b.host, serial: b.serial, poll_seconds: b.poll_seconds,
+    expected_panels: b.expected_panels, pvs_connection_mode: b.pvs_connection_mode, system: b.system};
+  if (card === "sense") return {sense: {enabled: b.sense.enabled, email: b.sense.email,
+    password: b.sense.password, mode: b.sense.mode, source: b.sense.source}};
+  if (card === "backfill") return {backfill: b.backfill};
+  if (card === "forecast") return {forecast: b.forecast};
+  return {retention_days: b.retention_days, webhook_url: b.webhook_url,
+    ha_webhook_url: b.ha_webhook_url, alerts: b.alerts, email: b.email,
+    billing: b.billing, ui: b.ui,
+    sense: {alerts_enabled: b.sense.alerts_enabled, long_run_hours: b.sense.long_run_hours}};
+}
+function cardState(card) { return JSON.stringify(cardBody(card)); }
+function refreshDirtyFlag() {
+  let any = false;
+  for (const card of SET_CARDS) {
+    const dirty = cardSnapshots[card] !== undefined && cardState(card) !== cardSnapshots[card];
+    if (dirty) any = true;
+    document.querySelectorAll(`[data-dirty="${card}"], [data-dirty-badge="${card}"]`)
+      .forEach(el => el.classList.toggle("hidden", !dirty));
+    const btn = document.querySelector(`[data-save-card="${card}"]`);
+    if (btn) btn.disabled = !dirty;
+  }
+  return any;
+}
+function refreshSettingsVisibility() {
+  const show = (id, on) => { const el = $(id); if (el) el.classList.toggle("hidden", !on); };
+  show("pollWrap", pvsModeValue() === "poll");
+  show("senseFields", $("nEnabled").checked);
+  show("bfFields", $("bfEnabled").checked);
+  show("emailFields", $("emailOn").checked);
+  show("webhookFields", $("webhookOn").checked);
+  show("lowProdFields", $("aLowProdOn").checked);
+  show("lowDailyFields", $("aLowDailyOn").checked);
+  show("longRunWrap", $("nAlerts").checked);
+}
+const chipState = {};
+function compassWord(deg) {
+  const d = ((Number(deg) || 180) % 360 + 360) % 360;
+  return ["north","north-east","east","south-east","south","south-west","west","north-west"][Math.round(d / 45) % 8];
+}
+function updateCardSummaries() {
+  if (!Object.keys(cardSnapshots).length) return;  // settings not loaded yet
+  const set = (id, text) => { const el = $(id); if (el && text) el.textContent = text; };
+  const host = $("sHost") && $("sHost").value;
+  const cap = Number($("sCapacityKw") && $("sCapacityKw").value) ||
+    (Number($("sPanelW") && $("sPanelW").value) * Number($("sExpected") && $("sExpected").value) / 1000);
+  set("sum-pvs", [host || "No gateway IP set",
+    Number($("sExpected") && $("sExpected").value) ? $("sExpected").value + " panels" : "panels auto",
+    cap ? cap.toFixed(2).replace(/0+$/, "").replace(/\.$/, "") + " kW system" : null,
+    pvsModeValue() === "websocket" ? "live stream" : "checks every 15 minutes"].filter(Boolean).join(" · "));
+  const senseOn = $("nEnabled") && $("nEnabled").checked;
+  set("sum-sense", !senseOn ? "Off — home usage comes from the gateway"
+    : [($("nEmail") && $("nEmail").value) || "no email saved",
+       ($("nSource") && $("nSource").value) === "pvs" ? "gateway measures home usage" : "measuring home usage",
+       ($("nMode") && $("nMode").value) === "poll" ? "updates every ~30 seconds" : "live stream",
+       "appliance alerts " + (($("nAlerts") && $("nAlerts").checked) ? "on" : "off")].join(" · "));
+  const bfOn = $("bfEnabled") && $("bfEnabled").checked;
+  const bfStatus = $("bfStatus") ? $("bfStatus").textContent.replace(/^Backfill status:\s*/, "") : "";
+  set("sum-backfill", bfOn
+    ? ["fills gaps on startup", ($("bfUser") && $("bfUser").value) || "no SunStrong login saved",
+       bfStatus && bfStatus !== "—" ? bfStatus : null].filter(Boolean).join(" · ")
+    : "Off — fills gaps from when the dashboard was off (SunStrong production, Sense consumption)");
+  const zip = $("fZip") && $("fZip").value.trim();
+  set("sum-forecast", zip ? `ZIP ${zip} · tilt ${$("fTilt").value}° · facing ${compassWord($("fAz").value)}`
+    : "Off — add a ZIP code to enable the Forecast tab");
+  const delivery = ["banner", ($("emailOn") && $("emailOn").checked) ? "email" : null,
+    ($("webhookOn") && $("webhookOn").checked) ? "webhook" : null].filter(Boolean).join(" + ");
+  set("sum-preferences", [`rate $${$("bRate") ? $("bRate").value || "—" : "—"}/kWh`,
+    "alerts: " + delivery, "tab order", "data & diagnostics"].join(" · "));
+  const pref = $("pill-preferences");
+  if (pref) { pref.textContent = "Alerts: " + delivery; pref.className = "pill off"; }
+}
+function updateSettingsChips(part) {
+  Object.assign(chipState, part || {});
+  const set = (id, text, cls) => { const el = $(id); if (el) { el.textContent = text; el.className = "pill " + cls; } };
+  if (chipState.gateway !== undefined)
+    set("pill-pvs", chipState.gateway
+      ? "Connected · " + (pvsModeValue() === "websocket" ? "live stream" : "gentle polling")
+      : "Offline", chipState.gateway ? "on" : "warn");
+  const sn = chipState.sense;
+  if (sn !== undefined) {
+    if (!sn || !sn.configured) set("pill-sense", "Not set up", "off");
+    else if ($("nEnabled") && !$("nEnabled").checked) set("pill-sense", "Off", "off");
+    else if (sn.ok) set("pill-sense", "Connected", "on");
+    else set("pill-sense", "Offline", "warn");
+  }
+  const bf = chipState.backfill;
+  if (bf !== undefined && bf) {
+    if (bf.running) set("pill-backfill", "Running", "on");
+    else if (bf.error) set("pill-backfill", "Last run failed", "warn");
+    else if (chipState.backfillOn) set("pill-backfill", "On", "on");
+    else set("pill-backfill", "Off", "off");
+  } else if (chipState.backfillOn !== undefined) {
+    set("pill-backfill", chipState.backfillOn ? "On" : "Off", chipState.backfillOn ? "on" : "off");
+  }
+  if (chipState.forecast !== undefined)
+    set("pill-forecast", chipState.forecast ? "On" : "Off", chipState.forecast ? "on" : "off");
+  updateCardSummaries();
+}
+function toggleSettingsCard(card, force) {
+  const body = document.querySelector(`[data-card-body="${card}"]`);
+  const btn = document.querySelector(`[data-configure="${card}"]`);
+  if (!body) return;
+  const open = force !== undefined ? force : body.classList.contains("hidden");
+  body.classList.toggle("hidden", !open);
+  if (btn) { btn.textContent = open ? "Close" : "Configure"; btn.setAttribute("aria-expanded", String(open)); }
+  return open;
+}
+async function saveCardInternal(card) {
+  const msg = document.querySelector(`[data-save-msg="${card}"]`);
+  const d = await postJSON("/api/config", cardBody(card));
+  if (msg) msg.textContent = d.ok
+    ? (card === "pvs" ? (d.connected ? "Saved & connected." : "Saved. Gateway not answering yet: " + (d.last_error || "")) : "Saved.")
+    : "Save failed";
+  if (d.ok) {
+    cardSnapshots[card] = cardState(card);
+    refreshDirtyFlag();
+    updateSettingsChips({backfillOn: $("bfEnabled").checked, forecast: !!$("fZip").value.trim()});
+  }
+  refreshStatus();
+  return d;
+}
+(function initSettingsCards() {
+  const view = $("view-settings"); if (!view) return;
+  view.querySelectorAll("[data-configure]").forEach(btn =>
+    btn.addEventListener("click", () => toggleSettingsCard(btn.dataset.configure)));
+  view.querySelectorAll("[data-save-card]").forEach(btn =>
+    btn.addEventListener("click", () => saveCardInternal(btn.dataset.saveCard)));
+  view.addEventListener("input", () => { refreshSettingsVisibility(); refreshDirtyFlag(); });
+  view.addEventListener("change", () => { refreshSettingsVisibility(); refreshDirtyFlag(); });
+  const mfa = $("mfaToggle");
+  if (mfa) mfa.addEventListener("click", () => $("mfaWrap").classList.toggle("hidden"));
+  const tz = $("bfTzToggle");
+  if (tz) tz.addEventListener("click", () => $("bfTzWrap").classList.toggle("hidden"));
+  view.querySelectorAll(".sec-help[data-help]").forEach(btn =>
+    btn.addEventListener("click", (e) => { e.stopPropagation(); openHelp(btn.dataset.help, btn); }));
+})();
+
 // settings
 async function loadSettings() {
   const c = await getJSON("/api/config");
   $("sHost").value = c.host || ""; $("sPoll").value = c.poll_seconds; $("sExpected").value = c.expected_panels;
+  document.querySelectorAll('input[name="sPvsMode"]').forEach(r => { r.checked = r.value === (c.pvs_connection_mode || "poll"); });
   const sys = c.system || {};
   $("sCapacityKw").value = sys.capacity_kw || ""; $("sPanelW").value = sys.panel_w || "";
   $("sRetention").value = c.retention_days;
@@ -1032,6 +1464,10 @@ async function loadSettings() {
   $("nMode").value = n.mode || "stream";
   $("nSource").value = n.source || "sense";
   $("nAlerts").checked = n.alerts_enabled !== false; $("nLongHours").value = n.long_run_hours ?? 2;
+  const bf = c.backfill || {};
+  $("bfEnabled").checked = !!bf.enabled; $("bfUser").value = bf.sunstrong_username || "";
+  $("bfTz").value = bf.timezone || "";
+  refreshBackfillStatus();
   const b = c.billing || {};
   $("bRate").value = b.rate_usd ?? ""; $("bFixed").value = b.fixed_charges_usd ?? ""; $("bCycleDay").value = b.cycle_start_day ?? "";
   const fo = c.forecast || {};
@@ -1042,18 +1478,33 @@ async function loadSettings() {
   $("eHost").value = e.smtp_host || ""; $("ePort").value = e.smtp_port || 587; $("eUser").value = e.username || "";
   $("eFrom").value = e.from || ""; $("eTo").value = e.to || ""; $("eTls").checked = e.use_tls !== false;
   $("wUrl").value = c.webhook_url || ""; $("wHa").value = c.ha_webhook_url || "";
+  $("emailOn").checked = !!e.smtp_host;
+  $("webhookOn").checked = !!(c.webhook_url || c.ha_webhook_url);
+  $("bfTzWrap").classList.toggle("hidden", !$("bfTz").value);
+  refreshSettingsVisibility();
+  updateSettingsChips({backfillOn: !!bf.enabled, forecast: !!fo.zip});
+  cardSnapshots = {};
+  for (const card of SET_CARDS) cardSnapshots[card] = cardState(card);
+  refreshDirtyFlag();
+  updateCardSummaries();
   const h = await getJSON("/api/health");
   $("healthBox").textContent = `v${h.version} · uptime ${Math.round(h.uptime_s / 60)} min · polls ${h.poll_count} ok / ${h.poll_failures} failed · last latency ${h.last_latency_ms ?? "—"} ms · history ${h.history_records} records (${Math.round(h.history_bytes / 1024)} KB) · active alerts ${h.active_alerts} · Sense ${h.sense_ok ? "connected" : "off"} · last error: ${h.last_error || "none"}`;
   const l = await getJSON("/api/logs");
   $("logsBox").innerHTML = l.logs.map(x => `<div class="logline"><span class="sub">${new Date(x.ts * 1000).toLocaleString()}</span> [${x.kind}] ${x.msg}</div>`).join("") || "—";
 }
-$("saveSettings").onclick = async () => {
-  const body = {
+function pvsModeValue() {
+  const r = document.querySelector('input[name="sPvsMode"]:checked');
+  return r ? r.value : "poll";
+}
+function collectSettingsBody() {
+  const emailOn = $("emailOn").checked, webhookOn = $("webhookOn").checked;
+  return {
     host: $("sHost").value, serial: $("sSerial").value,
     poll_seconds: Number($("sPoll").value), expected_panels: Number($("sExpected").value),
+    pvs_connection_mode: pvsModeValue(),
     system: {capacity_kw: Number($("sCapacityKw").value) || 0, panel_w: Number($("sPanelW").value) || 0},
     retention_days: Number($("sRetention").value),
-    webhook_url: $("wUrl").value, ha_webhook_url: $("wHa").value,
+    webhook_url: webhookOn ? $("wUrl").value : "", ha_webhook_url: webhookOn ? $("wHa").value : "",
     alerts: {
       gateway_offline_minutes: Number($("aOffline").value),
       low_production_enabled: $("aLowProdOn").checked, low_production_kw: Number($("aLowProdKw").value),
@@ -1061,30 +1512,52 @@ $("saveSettings").onclick = async () => {
       missing_inverters_enabled: $("aMissingOn").checked,
       low_daily_enabled: $("aLowDailyOn").checked, low_daily_kwh: Number($("aLowDailyKwh").value),
       low_daily_after: $("aLowDailyAfter").value, underperform_ratio: Number($("aUnder").value)},
-    email: {smtp_host: $("eHost").value, smtp_port: Number($("ePort").value), username: $("eUser").value,
-            password: $("ePass").value, from: $("eFrom").value, to: $("eTo").value, use_tls: $("eTls").checked},
+    email: emailOn ? {smtp_host: $("eHost").value, smtp_port: Number($("ePort").value), username: $("eUser").value,
+            password: $("ePass").value, from: $("eFrom").value, to: $("eTo").value, use_tls: $("eTls").checked}
+          : {smtp_host: "", smtp_port: Number($("ePort").value) || 587, username: $("eUser").value,
+            password: "", from: $("eFrom").value, to: "", use_tls: $("eTls").checked},
     sense: {enabled: $("nEnabled").checked, email: $("nEmail").value, password: $("nPass").value,
             mode: $("nMode").value, source: $("nSource").value,
             alerts_enabled: $("nAlerts").checked, long_run_hours: Number($("nLongHours").value) || 2},
+    backfill: {enabled: $("bfEnabled").checked, sunstrong_username: $("bfUser").value,
+               sunstrong_password: $("bfPass").value, timezone: $("bfTz").value.trim()},
     billing: {rate_usd: Number($("bRate").value) || 0, fixed_charges_usd: Number($("bFixed").value) || 0,
               cycle_start_day: Math.min(28, Math.max(1, Number($("bCycleDay").value) || 1))},
     forecast: {zip: $("fZip").value.trim(), tilt: Math.min(90, Math.max(0, Number($("fTilt").value) || 35)),
                azimuth: Math.min(359, Math.max(0, Number($("fAz").value) || 180))},
     ui: {tab_order: tabOrderEdit}
   };
-  const d = await postJSON("/api/config", body);
-  $("saveMsg").textContent = d.ok ? (d.connected ? "Saved & connected." : "Saved. Gateway not answering yet: " + (d.last_error || "")) : "Save failed";
-  refreshStatus();
-};
+}
 $("nTest").onclick = async () => {
-  $("nTestMsg").textContent = "Saving, then testing…";
+  $("nTestMsg").textContent = "Saving the Sense card, then testing…";
   $("nEnabled").checked = true;  // testing implies you want it on
-  await postJSON("/api/config", {sense: {enabled: true, email: $("nEmail").value, password: $("nPass").value}});
+  refreshSettingsVisibility();
+  await saveCardInternal("sense");
   const d = await postJSON("/api/test-sense", {mfa_code: $("nMfa").value});
   $("nTestMsg").textContent = d.ok
     ? `Sense OK — home ${Math.round(d.home_w)} W · solar ${Math.round(d.solar_w)} W`
     : ("Sense test failed: " + (d.error || (d.missing && d.missing.length ? "not configured — missing " + d.missing.join(", ") : "not configured")));
+  if (!d.ok && /mfa|two.factor|code/i.test(d.error || "")) $("mfaWrap").classList.remove("hidden");
   refreshStatus();
+};
+async function refreshBackfillStatus() {
+  try {
+    const s = await getJSON("/api/backfill/status");
+    const el = $("bfStatus"); if (!el) return;
+    el.textContent = "Backfill status: " + (s.running ? "running…"
+      : s.error ? "last run failed — " + s.error
+      : s.last_run ? `last run ${new Date(s.last_run * 1000).toLocaleString()} — ${s.detail || (s.added + " records added")}`
+      : s.configured ? "ready — no run yet" : "enter your SunStrong login, save, then backfill");
+    updateSettingsChips({backfill: s});
+    if (s.running) setTimeout(refreshBackfillStatus, 3000);
+  } catch (e) {}
+}
+$("bfRun").onclick = async () => {
+  $("bfMsg").textContent = "Saving the backfill card, then backfilling…";
+  await saveCardInternal("backfill");
+  const d = await postJSON("/api/backfill/run");
+  $("bfMsg").textContent = d.ok ? "Backfill started — watch the status line." : ("Backfill not started: " + (d.error || ""));
+  refreshBackfillStatus();
 };
 $("cfgExport").onclick = async () => { $("cfgText").value = JSON.stringify(await getJSON("/api/config/export"), null, 2); $("cfgMsg").textContent = "Exported (secrets excluded)."; };
 $("cfgImport").onclick = async () => {
@@ -1097,119 +1570,127 @@ $("rebuildBtn").onclick = async () => {
 };
 
 function tickClock() { const el = $("hdClock"); if (el) el.textContent = new Date().toLocaleTimeString([], {hour: "numeric", minute: "2-digit", second: "2-digit"}); }
-// ---- Settings section help: a ? button beside each section's +/− button opens
-// ---- a popup explaining every input in that section, with example values ----
-const SECTION_HELP = {
-  "Connection (admin)": {
-    intro: "How the dashboard reaches your PVS6 solar gateway and how much history it keeps.",
-    foot: "Changes take effect when you press 💾 Save settings at the bottom of this page.",
-    fields: [
-      ["PVS6 IP address", "The gateway's address on your home network — the dashboard polls it directly. Find it in your router's connected-devices list.", "192.168.1.50"],
-      ["PVS6 serial", "The serial number on the gateway's label. It is only used to log in to your own gateway (the login password is its last 5 characters) and stays in a local file on this computer. Leave blank to keep the saved one.", "the code on the PVS6 sticker"],
-      ["Background poll interval (seconds)", "Minimum spacing between PVS6 polls. Gentle polling caps livedata at every 15 minutes and the full device list at hourly, even with a dashboard open; a slower value here still wins.", "900"],
-      ["Expected panels / inverters", "How many inverters the Devices tab expects; any that stop reporting get flagged. 0 = auto (learned from the gateway).", "20"],
-      ["System size (kW)", "Your system's nameplate size. It powers the capacity gauge and the forecast. Leave blank to calculate it as panel watts × expected panels.", "8.0"],
-      ["Panel rating (watts)", "The rated watts of one panel, from its spec sheet.", "400"],
-      ["Data retention (days)", "How many days of history to keep before older data is pruned. 0 = keep forever.", "365"],
-      ["Gateway connectivity test", "Button: tries the gateway right away and reports back — use it after changing the IP address.", ""]
-    ]
-  },
-  "Sense home monitor (optional)": {
-    intro: "Sense is a home energy monitor with clamps on your mains. Connected here, it supplies the Home usage numbers; solar normally stays with the PVS6, with Sense as the fallback when the gateway is down.",
-    foot: "Changes take effect when you press 💾 Save settings at the bottom of this page.",
-    fields: [
-      ["Use Sense for home usage", "Master switch for the Sense integration. The Sense tab only appears when an account email and password are saved below.", "checked"],
-      ["Sense data mode", "Live stream holds Sense's realtime feed open for ~1-second updates; Polling fetches every ~30 seconds instead. Live stream is the better default.", "Live stream"],
-      ["Consumption source", "Which meter the Overview and Live tabs trust for Home usage. 'Sense' falls back to the PVS6 automatically if Sense disconnects; 'PVS6' keeps Home usage on the gateway. Either way, if the gateway is down and Sense is configured, solar falls back to Sense.", "Sense"],
-      ["Sense account email", "The email address you sign in to the Sense phone app with.", "you@example.com"],
-      ["Sense password", "Your Sense app password, stored only in the local config file on this computer. Leave blank to keep the saved one.", "••••••••"],
-      ["MFA code", "Only if your Sense account has two-factor authentication: type the current 6-digit code from your authenticator app, then press Test Sense connection right away — codes expire fast.", "123456"],
-      ["Test Sense connection", "Button: signs in with the details above and shows the result next to 'Sense status'.", ""],
-      ["Sense appliance alerts", "Get an alert when a Sense appliance finishes a run, or runs longer than the limit below. Delivered the same way as other alerts (banner, email, webhook).", "checked"],
-      ["Long-run alert after (hours)", "How long an appliance may run continuously before the 'running too long' alert fires.", "2"]
-    ]
-  },
-  "Billing & costs": {
-    intro: "Used for the cost estimates and the billing-cycle projection in the Sense tab. Copy the numbers from your own electric bill.",
-    foot: "Changes take effect when you press 💾 Save settings at the bottom of this page.",
-    fields: [
-      ["Electric rate ($/kWh)", "Your all-in price per kWh — supply + delivery + per-kWh fees — from your bill. Costs and savings everywhere use this rate.", "0.15"],
-      ["Fixed charges per bill ($)", "The flat monthly charges solar can't offset — the customer charge and fixed fees — from your bill.", "12.00"],
-      ["Billing cycle starts on day of month", "The day your billing cycle begins, from the service period printed on your bill. The cycle card counts from this day each month.", "1"]
-    ]
-  },
-  "Solar forecast": {
-    intro: "Powers the Forecast tab — expected solar production for your roof, from Forecast.Solar (free, no account needed).",
-    foot: "Changes take effect when you press 💾 Save settings. The Forecast tab appears once a ZIP code is saved.",
-    fields: [
-      ["ZIP code", "Locates the forecast for your home.", "90210"],
-      ["Roof tilt (degrees)", "How sloped the panels are: 0 = flat, most pitched roofs are 25–40, 90 = mounted on a wall.", "35"],
-      ["Panel direction (compass degrees)", "The direction the panels face: 90 = east, 180 = south, 270 = west. South is best in the northern hemisphere.", "180"]
-    ]
-  },
-  "Dashboard tabs": {
-    intro: "The order of the tabs in the top menu.",
-    foot: "",
-    fields: [
-      ["Tab rows", "Drag a row by its ⠿ handle, or use its ↑ / ↓ buttons, to move it. The new order applies when you press 💾 Save settings.", "Overview first, Settings last"],
-      ["Sense and Forecast rows", "These tabs only show in the menu when their feature is set up — Sense needs saved account info above, Forecast needs a saved ZIP code — wherever they sit in this list.", ""]
-    ]
-  },
-  "Alert rules": {
-    intro: "When a rule fires, the alert appears in the Alerts tab and as a banner, and is sent by email or webhook if those are set up below.",
-    foot: "Changes take effect when you press 💾 Save settings at the bottom of this page.",
-    fields: [
-      ["Gateway offline after (minutes)", "Alert when no poll has succeeded for this long — usually means the gateway lost power or network, or its IP address changed.", "5"],
-      ["Low production rule enabled", "Alert when solar output stays below the threshold during the window below — catches a tripped breaker or a failed gateway on a sunny day.", "checked"],
-      ["Low production threshold (kW)", "Output below this during the window counts as 'low'.", "0.5"],
-      ["Low production window start / end", "The hours the low-production rule watches — pick the sunniest part of your day.", "10:00 – 14:00"],
-      ["Missing inverters rule enabled", "Alert when an expected inverter stops reporting.", "checked"],
-      ["Low daily production rule enabled", "Alert in the evening if the whole day produced less than the threshold below.", "checked"],
-      ["Low daily threshold (kWh)", "Days under this total trigger the alert — set it below a typical poor-weather day to avoid noise.", "5"],
-      ["Low daily check after", "The alert is evaluated at this time, once the day is mostly done.", "18:00"],
-      ["Underperforming if lifetime below % of average", "On the Devices tab, an inverter is flagged when its lifetime output is under this share of the fleet average — 0.88 means 88%. Catches shading or a weak panel.", "0.88"]
-    ]
-  },
-  "Email alerts (SMTP)": {
-    intro: "Sends alert emails through your own mail account. Every field must be filled in for email alerts to work.",
-    foot: "Changes take effect when you press 💾 Save settings at the bottom of this page.",
-    fields: [
-      ["SMTP host", "Your provider's outgoing mail server.", "smtp.gmail.com"],
-      ["SMTP port", "587 for STARTTLS, 465 for SSL.", "587"],
-      ["Username", "Usually your full email address.", "you@gmail.com"],
-      ["Password / app password", "For Gmail, create an 'app password' in your Google account — your normal password won't work there. Leave blank to keep the saved one.", "a 16-character app password"],
-      ["From", "The address alerts are sent from — usually the same as the username.", "you@gmail.com"],
-      ["To", "Where alerts are delivered. Can be the same address, or a different one.", "you@gmail.com"],
-      ["Use STARTTLS", "On for port 587; off for port 465 (SSL).", "checked for port 587"]
-    ]
-  },
-  "Webhook / Home Assistant": {
-    intro: "Lets other systems react to alerts. Leave both blank if you don't use them.",
-    foot: "Changes take effect when you press 💾 Save settings at the bottom of this page.",
-    fields: [
-      ["Webhook URL", "Every new alert is POSTed to this address as JSON. Point it at your own endpoint or an automation service.", "https://example.com/hooks/solar-alerts"],
-      ["Home Assistant webhook URL", "A webhook trigger URL from Home Assistant — create an automation with a Webhook trigger there and paste its URL here.", "https://homeassistant.local/api/webhook/solar_alerts"]
-    ]
-  },
-  "Configuration export / import": {
-    intro: "Back up your settings, or move them to another install of this dashboard.",
-    foot: "Export and Import act right away — they don't use the Save settings button.",
-    fields: [
-      ["The text box", "Export fills it with your settings as JSON text; Import reads what you paste here. The PVS6 serial and passwords are never exported.", ""],
-      ["Export config", "Button: writes your current saved settings into the box so you can copy them into a file.", ""],
-      ["Import config", "Button: applies the pasted settings. Your saved serial and passwords are kept unless the pasted config includes new ones.", ""]
-    ]
-  },
-  "Data & diagnostics": {
-    intro: "Tools for when something looks wrong.",
-    foot: "These act immediately.",
-    fields: [
-      ["Rebuild summaries from raw data", "Button: recomputes the daily totals and charts from the raw history file. Use it if numbers look wrong after an outage or a clock change. Nothing is deleted.", ""],
-      ["API health", "Live status of the collector: app version, last successful poll, and recent errors.", ""],
-      ["Collector logs", "The server's most recent log lines. Repeated 'poll failed' lines mean the gateway can't be reached — check its power, network, and IP address first.", ""]
-    ]
-  }
+// ---- Settings category help: a ? button in each panel header opens a
+// ---- popup explaining every input in that category, with example values ----
+const SECTION_HELP = {};
+SECTION_HELP["Connection"] = {
+  intro: "How the dashboard reaches your PVS6 solar gateway.",
+  foot: "Changes take effect when you press this card's 💾 Save button.",
+  fields: [
+    ["Gateway IP address", "The gateway's address on your home network — the dashboard talks to it directly on your LAN. Find it in your router's connected-devices list.", "192.168.1.50"],
+    ["Gateway serial", "The serial number on the gateway's label. It is only used to log in to your own gateway (the login password is its last 5 characters) and stays in a local file on this computer. Leave blank to keep the saved one.", "the code on the PVS6 sticker"],
+    ["Check every 15 minutes (gentle polling)", "Asks the gateway for live data every 15 minutes and the full device list hourly, with 15/30/60-minute backoff after failures. Gentlest on the gateway; PVS6 values update in steps between checks (Sense still streams live). Choose this if the gateway has been going offline.", ""],
+    ["Live stream (WebSocket)", "The gateway pushes solar/home/grid about every second — no live-data polling, only the hourly device list still touches it. Trade-off: on some gateways the stream goes stale after several minutes; the dashboard detects that (no message for 90 seconds), shows Sense solar meanwhile if Sense is set up, and reconnects after 15/30/60 minutes rather than hammering the gateway. A stale stream is a gateway quirk, not lost data — history backfill fills the gap.", ""],
+    ["Background poll interval (seconds)", "Minimum spacing between PVS6 polls in polling mode. Gentle polling caps livedata at every 15 minutes and the full device list at hourly, even with a dashboard open; a slower value here still wins.", "900"],
+    ["Save & test connection", "Button: saves this card first, then tries the gateway right away and reports back — use it after changing the IP address. Each Settings card saves on its own; the ● unsaved badge means that card has edits not yet saved.", ""],
+    ["Grid in / grid out", "Grid in means your home is pulling power from the utility; grid out means excess solar is being exported. The PVS6 reports net power positive when importing — the dashboard converts that sign, so solar + grid in = home usage.", ""],
+    ["Header icons", "The Gateway and Sense icons at the top right show connection status (dot = connected, slash = offline). Click one to jump here with its card open.", ""]
+  ]
 };
+SECTION_HELP["Solar & rates"] = {
+  intro: "Your system's size, and the bill numbers behind every cost estimate.",
+  foot: "Changes take effect when you press this card's 💾 Save button.",
+  fields: [
+    ["System size (kW)", "Your system's nameplate size. It powers the capacity bar and the forecast. Leave blank to calculate it as panel watts × expected panels.", "8.0"],
+    ["Panel rating (watts)", "The rated watts of one panel, from its spec sheet.", "400"],
+    ["Panels / inverters expected", "How many inverters the Devices tab expects; any that stop reporting get flagged. 0 = auto (learned from the gateway).", "20"],
+    ["Electric rate ($/kWh)", "Your all-in price per kWh — supply + delivery + per-kWh fees — from your bill. Costs and savings everywhere use this rate.", "0.15"],
+    ["Fixed charges per bill ($)", "The flat monthly charges solar can't offset — the customer charge and fixed fees — from your bill.", "12.00"],
+    ["Billing cycle starts on day of month", "The day your billing cycle begins, from the service period printed on your bill. The cycle card counts from this day each month.", "1"]
+  ]
+};
+SECTION_HELP["Sense"] = {
+  intro: "Sense is a home energy monitor with clamps on your mains. Connected here, it supplies the Home usage numbers; solar normally stays with the PVS6, with Sense as the fallback when the gateway is down.",
+  foot: "Changes take effect when you press this card's 💾 Save button.",
+  fields: [
+    ["Use Sense for home usage", "Master switch for the Sense integration. The Sense tab only appears when an account email and password are saved below.", "checked"],
+    ["Sense account email", "The email address you sign in to the Sense phone app with.", "you@example.com"],
+    ["Sense password", "Your Sense app password, stored only in the local config file on this computer. Leave blank to keep the saved one.", "••••••••"],
+    ["Home usage measured by", "Which meter the Overview and Live tabs trust for Home usage. 'Sense' falls back to the PVS6 automatically if Sense disconnects; 'Gateway' keeps Home usage on the PVS6. Either way, if the gateway is down and Sense is configured, solar falls back to Sense. This is separate from update frequency, below.", "Sense"],
+    ["Sense updates", "Live stream holds Sense's realtime feed open for ~1-second updates; Every ~30 seconds fetches periodically instead. Live stream is the better default.", "Live stream"],
+    ["MFA code", "Only if your Sense account has two-factor authentication: press the two-factor button, type the current 6-digit code from your authenticator app, then press Save & test Sense connection right away — codes expire fast.", "123456"],
+    ["Save & test Sense connection", "Button: saves the Sense card first, then signs in with the details above and shows the result next to 'Sense status'.", ""]
+  ]
+};
+SECTION_HELP["History & backfill"] = {
+  intro: "Fills history gaps from when this dashboard was off, using hourly cloud data. SunStrong supplies production (free tier: per-panel hourly; premium accounts get full system data, detected automatically). Sense supplies consumption plus provisional production. The two sides run independently — if one login fails, the other still fills its half, and the status line says which part is pending.",
+  foot: "Automatic runs happen on dashboard startup when enabled. Save & backfill now saves this card first, then runs.",
+  fields: [
+    ["Fill history gaps automatically on startup", "On each dashboard start, look for gaps longer than 2 hours (most recent 31 days) and fill the missing hours. Only empty hours are filled — live records are never overwritten, and re-running is safe. Sense production values are provisional: when SunStrong production later arrives, it replaces them.", "on"],
+    ["SunStrong username / password", "The same login as the SunStrong phone app. Stored only in config.json on this computer, never exported or logged. Leave the password blank to keep the saved one. Sense consumption uses your Sense login from the Sense card.", "you@example.com"],
+    ["Site timezone", "Timezone the hourly buckets align to. Blank uses the timezone SunStrong has for your site, which is normally correct.", "America/Chicago"],
+    ["Save & backfill now", "Button: saves this card and runs one backfill pass in the background; the status line reports records added or the error.", ""]
+  ]
+};
+SECTION_HELP["Forecast"] = {
+  intro: "Powers the Forecast tab — expected solar production for your roof, from Forecast.Solar (free, no account needed). The last good forecast is cached on disk, so restarts don't refetch; if the service rate-limits (HTTP 429), the dashboard backs off and shows the cached forecast labelled with its update time, or a clearly-labelled Open-Meteo estimate. Forecast-vs-actual grading uses only real Forecast.Solar captures — estimates never count, and days with no data show as gaps, not zeros.",
+  foot: "Changes take effect when you press 💾 Save forecast. The Forecast tab appears once a ZIP code is saved.",
+  fields: [
+    ["ZIP code", "Locates the forecast for your home.", "90210"],
+    ["Roof tilt (degrees)", "How sloped the panels are: 0 = flat, most pitched roofs are 25–40, 90 = mounted on a wall.", "35"],
+    ["Panels face (compass degrees)", "The direction the panels face: 90 = east, 180 = south, 270 = west. South is best in the northern hemisphere.", "180"]
+  ]
+};
+SECTION_HELP["Alerts & delivery"] = {
+  intro: "When a rule fires, the alert appears in the Alerts tab and as a banner, and is sent by email or webhook if those are set up below.",
+  foot: "Changes take effect when you press this card's 💾 Save button.",
+  fields: [
+    ["Gateway offline after (minutes)", "Alert when the gateway has sent no successful update (poll or stream) for this long — usually means the gateway lost power or network, or its IP address changed.", "5"],
+    ["Low production rule enabled", "Alert when solar output stays below the threshold during the window below — catches a tripped breaker or a failed gateway on a sunny day.", "checked"],
+    ["Low production threshold (kW)", "Output below this during the window counts as 'low'.", "0.5"],
+    ["Low production window start / end", "The hours the low-production rule watches — pick the sunniest part of your day.", "10:00 – 14:00"],
+    ["Missing inverters rule enabled", "Alert when an expected inverter stops reporting.", "checked"],
+    ["Low daily production rule enabled", "Alert in the evening if the whole day produced less than the threshold below.", "checked"],
+    ["Low daily threshold (kWh)", "Days under this total trigger the alert — set it below a typical poor-weather day to avoid noise.", "5"],
+    ["Low daily check after", "The alert is evaluated at this time, once the day is mostly done.", "18:00"],
+    ["Underperforming if lifetime below % of average", "On the Devices tab, an inverter is flagged when its lifetime output is under this share of the fleet average — 0.88 means 88%. Catches shading or a weak panel.", "0.88"],
+    ["Sense appliance alerts", "Get an alert when a Sense appliance finishes a run, or runs longer than the limit below. Delivered the same way as other alerts (banner, email, webhook).", "checked"],
+    ["Long-run alert after (hours)", "How long an appliance may run continuously before the 'running too long' alert fires.", "2"],
+    ["Email alerts (SMTP)", "Sends alert emails through your own mail account. Every field must be filled in for email alerts to work. Turning it off and saving disables email (clears the SMTP host and recipient; other fields are kept).", ""],
+    ["SMTP host", "Your provider's outgoing mail server.", "smtp.gmail.com"],
+    ["SMTP port", "587 for STARTTLS, 465 for SSL.", "587"],
+    ["Username", "Usually your full email address.", "you@gmail.com"],
+    ["Password / app password", "For Gmail, create an 'app password' in your Google account — your normal password won't work there. Leave blank to keep the saved one.", "a 16-character app password"],
+    ["From", "The address alerts are sent from — usually the same as the username.", "you@gmail.com"],
+    ["To", "Where alerts are delivered. Can be the same address, or a different one.", "you@gmail.com"],
+    ["Use STARTTLS", "On for port 587; off for port 465 (SSL).", "checked for port 587"],
+    ["Webhook / Home Assistant delivery", "Lets other systems react to alerts. Turning it off and saving clears both URLs.", ""],
+    ["Webhook URL", "Every new alert is POSTed to this address as JSON. Point it at your own endpoint or an automation service.", "https://example.com/hooks/solar-alerts"],
+    ["Home Assistant webhook URL", "A webhook trigger URL from Home Assistant — create an automation with a Webhook trigger there and paste its URL here.", "https://homeassistant.local/api/webhook/solar_alerts"]
+  ]
+};
+SECTION_HELP["Data & appearance"] = {
+  intro: "Tab order, history retention, settings backup, and diagnostics.",
+  foot: "Tab order and retention take effect on 💾 Save preferences. Export, import and rebuild act immediately.",
+  fields: [
+    ["Tab rows", "Drag a row by its ⠿ handle, or use its ↑ / ↓ buttons, to move it. The new order applies when you press 💾 Save preferences.", "Overview first, Settings last"],
+    ["Sense and Forecast rows", "These tabs only show in the menu when their feature is set up — Sense needs saved account info, Forecast needs a saved ZIP code — wherever they sit in this list.", ""],
+    ["Data retention (days)", "How many days of history to keep before older data is pruned. 0 = keep forever.", "365"],
+    ["The export / import text box", "Export fills it with your settings as JSON text; Import reads what you paste here. The PVS6 serial and passwords are never exported.", ""],
+    ["Export config", "Button: writes your current saved settings into the box so you can copy them into a file.", ""],
+    ["Import config", "Button: applies the pasted settings immediately. Your saved serial and passwords are kept unless the pasted config includes new ones.", ""],
+    ["Rebuild summaries from raw data", "Button: recomputes the daily totals and charts from the raw history file. Use it if numbers look wrong after an outage or a clock change. Nothing is deleted.", ""],
+    ["API health", "Live status of the collector: app version, last successful poll, and recent errors.", ""],
+    ["Collector logs", "The server's most recent log lines. Repeated gateway failure or 'stream stale' lines mean the gateway can't be reached or its stream dropped — check its power, network, and IP address first.", ""]
+  ]
+};
+
+// Regroup category help into the five status cards (field text/examples unchanged).
+SECTION_HELP["PVS6 gateway"] = {
+  intro: SECTION_HELP["Connection"].intro + " System size lives here too, since the forecast and capacity bar read it. This card saves on its own — other cards keep their own unsaved edits.",
+  foot: "Changes take effect when you press 💾 Save gateway.",
+  fields: SECTION_HELP["Connection"].fields.concat(SECTION_HELP["Solar & rates"].fields.slice(0, 3))
+};
+SECTION_HELP["Preferences"] = {
+  intro: "Electric bill numbers, alert rules and delivery, tab order, and data tools.",
+  foot: "Changes take effect when you press 💾 Save preferences. Export, import and rebuild act immediately.",
+  fields: SECTION_HELP["Solar & rates"].fields.slice(3)
+    .concat(SECTION_HELP["Alerts & delivery"].fields, SECTION_HELP["Data & appearance"].fields)
+};
+delete SECTION_HELP["Connection"];
+delete SECTION_HELP["Solar & rates"];
+delete SECTION_HELP["Alerts & delivery"];
+delete SECTION_HELP["Data & appearance"];
 let helpAnchor = null;
 function closeHelp() { const p = $("helpPop"); if (p) p.classList.add("hidden"); helpAnchor = null; }
 function openHelp(title, btn) {
@@ -1249,53 +1730,6 @@ document.addEventListener("mousedown", (e) => {
   if (p && !p.classList.contains("hidden") && !p.contains(e.target) && !(helpAnchor && helpAnchor.contains(e.target))) closeHelp();
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeHelp(); });
-// ---- collapsible Settings sections; open/closed state persists in the browser ----
-(function () {
-  const view = $("view-settings");
-  if (!view) return;
-  const KEY = "edSettingsOpen";
-  let openSet = null;
-  try { const raw = localStorage.getItem(KEY); if (raw) openSet = new Set(JSON.parse(raw)); } catch (e) {}
-  if (!openSet) openSet = new Set(["Connection (admin)"]);
-  const save = () => { try { localStorage.setItem(KEY, JSON.stringify([...openSet])); } catch (e) {} };
-  const sections = [];
-  view.querySelectorAll(":scope > .card").forEach(card => {
-    const h2 = card.querySelector("h2");
-    if (!h2) return;
-    const title = h2.textContent.trim();
-    const body = document.createElement("div");
-    body.className = "sec-body";
-    [...card.childNodes].forEach(n => { if (n !== h2) body.appendChild(n); });
-    card.appendChild(body);
-    h2.classList.add("sec-head");
-    h2.title = "Click to collapse / expand";
-    const chev = document.createElement("span");
-    chev.className = "sec-chev";
-    h2.appendChild(chev);
-    const helpBtn = document.createElement("button");
-    helpBtn.type = "button";
-    helpBtn.className = "sec-help";
-    helpBtn.textContent = "?";
-    helpBtn.title = "Help — what each setting in this section does";
-    helpBtn.addEventListener("click", (e) => { e.stopPropagation(); openHelp(title, helpBtn); });
-    h2.insertBefore(helpBtn, chev);
-    const render = () => {
-      const open = openSet.has(title);
-      body.style.display = open ? "" : "none";
-      chev.textContent = open ? "−" : "+";
-      card.classList.toggle("closed", !open);
-    };
-    h2.addEventListener("click", () => {
-      if (openSet.has(title)) openSet.delete(title); else openSet.add(title);
-      save(); render();
-    });
-    sections.push({title, render});
-    render();
-  });
-  const all = $("expandAll"), none = $("collapseAll");
-  if (all) all.onclick = () => { sections.forEach(s => openSet.add(s.title)); save(); sections.forEach(s => s.render()); };
-  if (none) none.onclick = () => { openSet.clear(); save(); sections.forEach(s => s.render()); };
-})();
 // seasonal fusion background (meteorological seasons, Northern Hemisphere):
 // spring Mar–May, summer Jun–Aug, fall Sep–Nov, winter Dec–Feb
 (function () {

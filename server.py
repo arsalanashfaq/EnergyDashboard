@@ -6,6 +6,7 @@ config.json (chmod 600); it is used only to log in to your own PVS6 on your
 home network (user ssm_owner, password = last 5 chars of the serial).
 """
 import base64
+import hashlib
 import calendar as cal
 import csv
 import io
@@ -33,6 +34,8 @@ ALERTS_PATH = os.path.join(BASE, "alerts.jsonl")
 SENSE_STATE_PATH = os.path.join(BASE, "sense_state.json")
 SENSE_AUDIT_PATH = os.path.join(BASE, "sense_audit.json")
 FC_HISTORY_PATH = os.path.join(BASE, "forecast_history.json")
+FC_CACHE_PATH = os.path.join(BASE, "forecast_cache.json")
+GEO_CACHE_PATH = os.path.join(BASE, "geocode_cache.json")
 LOG_PATH = os.path.join(BASE, "collector.log")
 STATIC = os.path.join(BASE, "static")
 PORT = int(os.environ.get("PVS_DASH_PORT", "8765"))
@@ -40,6 +43,7 @@ STARTED = time.time()
 
 DEFAULTS = {
     "host": "", "serial": "", "poll_seconds": 60,
+    "pvs_connection_mode": "poll", "pvs_ws_port": 9002,
     "expected_panels": 0, "retention_days": 365,
     "webhook_url": "", "ha_webhook_url": "",
     "alerts": {
@@ -54,6 +58,8 @@ DEFAULTS = {
               "from": "", "to": "", "use_tls": True},
     "sense": {"enabled": False, "email": "", "password": "",
               "alerts_enabled": True, "long_run_hours": 2, "source": "sense"},
+    "backfill": {"enabled": False, "sunstrong_username": "",
+                 "sunstrong_password": "", "site_key": "", "timezone": ""},
     "billing": {"rate_usd": 0.15, "fixed_charges_usd": 0, "cycle_start_day": 1},
     "system": {"capacity_kw": 0, "panel_w": 0},
     "forecast": {"zip": "", "tilt": 35, "azimuth": 180},
@@ -72,10 +78,13 @@ PVS_FAILURE_BACKOFF = (900, 1800, 3600)  # then hourly while it stays down
 
 lock = threading.Lock()
 poll_lock = threading.Lock()
+_history_lock = threading.Lock()  # append_history vs backfill merge rewrite
 state = {"connected": False, "last_poll": None, "last_success": None,
          "last_error": "", "live": None, "poll_count": 0, "poll_failures": 0,
          "consecutive_failures": 0, "next_poll_after": 0,
-         "last_fallback_history": 0,
+         "last_fallback_history": 0, "last_ws_history": 0,
+         "ws_state": "off", "ws_last_message": None,
+         "ws_next_retry": None, "ws_messages": 0,
          "last_latency_ms": None, "active_alerts": {}, "notified": {}}
 logs = []
 
@@ -236,6 +245,32 @@ class PVS:
             self.login()
             return self._get(path)
 
+    def enable_telemetry_ws(self):
+        """Ask the PVS6 to start its telemetry WebSocket (one HTTPS
+        request; the stream itself is then unauthenticated on the LAN)."""
+        return self._get_authed("/vars?set=/sys/telemetryws/enable=1")
+
+    def fetch_devices_only(self, force=False):
+        """Fetch (at most hourly) and parse just the device list, for
+        WebSocket mode where livedata arrives by stream. Returns
+        (parsed_devices, stale). A failed fetch keeps the cached list
+        and is not retried for an hour, so a sick gateway is not
+        hammered by the panel refresh either."""
+        now = time.time()
+        if (not force and getattr(self, "devices_attempt_at", 0)
+                and now - self.devices_attempt_at < PVS_DEVICE_LIST_SECONDS):
+            return parse_all({}, self.devices_doc or {}), True
+        self.devices_attempt_at = now
+        try:
+            self.devices_doc = json.loads(
+                self._get_authed("/cgi-bin/dl_cgi/devices/list"))
+            self.devices_at = time.time()
+            return parse_all({}, self.devices_doc), False
+        except Exception:
+            if self.devices_doc is None:
+                raise
+            return parse_all({}, self.devices_doc), True
+
     def fetch_all(self, force_devices=False):
         live_raw = self._get_authed("/vars?match=livedata&fmt=obj")
         need_devices = (force_devices or self.devices_doc is None
@@ -291,9 +326,16 @@ def parse_all(livedata, devices_doc):
             meters[key] = {"state": d.get("STATE", ""), "power_kw": fnum(d.get("p_3phsum_kw")),
                            "lifetime_kwh": fnum(d.get("net_ltea_3phsum_kwh"))}
     panels.sort(key=lambda p: p["serial"])
-    return {"pv_kw": pv_p, "grid_kw": net_p,
-            "grid_dir": "exporting" if net_p > 0.005 else ("importing" if net_p < -0.005 else "balanced"),
-            "home_kw": pv_p - net_p,
+    # PVS6 net_p sign: positive = grid SUPPLYING the home (importing),
+    # negative = exporting (pypvs LocalAPI: pv_p + net_p + ess_p =
+    # site_load_p; user-verified 2026-12-30: 648 W solar + 362 W net
+    # = 1.01 kW home). Dashboard convention is the opposite
+    # (grid_kw positive = exporting), so flip here at the boundary.
+    grid_kw = -net_p
+    site_load = fnum(livedata.get("/sys/livedata/site_load_p"))
+    return {"pv_kw": pv_p, "grid_kw": grid_kw,
+            "grid_dir": "exporting" if grid_kw > 0.005 else ("importing" if grid_kw < -0.005 else "balanced"),
+            "home_kw": site_load if site_load is not None else pv_p + net_p,
             "pv_lifetime_kwh": fnum(livedata.get("/sys/livedata/pv_en")),
             "net_lifetime_kwh": fnum(livedata.get("/sys/livedata/net_en")),
             "home_lifetime_kwh": fnum(livedata.get("/sys/livedata/site_load_en")),
@@ -314,8 +356,9 @@ def append_history(live):
     if not live.get("devices_stale"):
         rec["panels"] = [{"s": p["serial"], "p": p["power_w"], "l": p["lifetime_kwh"],
                           "st": p["state"], "ls": p["last_seen"]} for p in live["panels"]]
-    with open(HISTORY_PATH, "a") as f:
-        f.write(json.dumps(rec) + "\n")
+    with _history_lock:
+        with open(HISTORY_PATH, "a") as f:
+            f.write(json.dumps(rec) + "\n")
 
 
 def read_history():
@@ -357,7 +400,23 @@ def summarize(records, start_dt, end_dt):
     def delta(key):
         vals = [r[key] for r in rs if r.get(key) is not None]
         return round(max(vals) - min(vals), 3) if len(vals) >= 2 else 0
+    def signed_delta(key):
+        # net_en is a signed net-consumption counter: it rises while
+        # importing and falls while exporting (pypvs LocalAPI example:
+        # net_p +0.675 importing, net_en 6121.310 -> 6121.330).
+        # max-min would lose direction and overstate periods that
+        # change direction; chronological last-first is the true net
+        # (positive = net import over the period).
+        vals = [r[key] for r in rs if r.get(key) is not None]
+        return round(vals[-1] - vals[0], 3) if len(vals) >= 2 else 0
     imp = exp = 0.0
+    for r in rs:
+        # Hourly backfill records carry explicit energy for their hour;
+        # live records are integrated below. The two never overlap (a
+        # backfilled hour had no live records by construction).
+        if r.get("backfill"):
+            imp += r.get("import_kwh") or 0.0
+            exp += r.get("export_kwh") or 0.0
     for a, b in zip(rs, rs[1:]):
         dt_h = max(0.0, (b["ts"] - a["ts"]) / 3600.0)
         if dt_h > 0.5:
@@ -372,8 +431,17 @@ def summarize(records, start_dt, end_dt):
         else:
             imp += -g * dt_h
     peak = max(rs, key=lambda r: r.get("pv_kw") or 0)
-    return {"generated_kwh": delta("pv_lifetime_kwh"), "consumed_kwh": delta("home_lifetime_kwh"),
-            "net_grid_kwh": delta("net_lifetime_kwh"), "import_kwh": round(imp, 3),
+    gen = delta("pv_lifetime_kwh")
+    if not gen:
+        # No lifetime counters in range (pure backfill): sum hourly energy.
+        # When counters exist they already include the backfilled period,
+        # so summing too would double-count.
+        gen = round(sum(r.get("pv_kwh") or 0.0 for r in rs if r.get("backfill")), 3)
+    cons = delta("home_lifetime_kwh")
+    if not cons:
+        cons = round(sum(r.get("home_kwh") or 0.0 for r in rs if r.get("backfill")), 3)
+    return {"generated_kwh": gen, "consumed_kwh": cons,
+            "net_grid_kwh": signed_delta("net_lifetime_kwh"), "import_kwh": round(imp, 3),
             "export_kwh": round(exp, 3), "peak_kw": peak.get("pv_kw") or 0,
             "peak_ts": peak.get("ts"), "records": len(rs)}
 
@@ -402,13 +470,14 @@ def prune_history():
     if days <= 0:
         return 0
     cutoff = time.time() - days * 86400
-    recs = read_history()
-    keep = [r for r in recs if r.get("ts", 0) >= cutoff]
-    removed = len(recs) - len(keep)
-    if removed:
-        with open(HISTORY_PATH, "w") as f:
-            for r in keep:
-                f.write(json.dumps(r) + "\n")
+    with _history_lock:
+        recs = read_history()
+        keep = [r for r in recs if r.get("ts", 0) >= cutoff]
+        removed = len(recs) - len(keep)
+        if removed:
+            with open(HISTORY_PATH, "w") as f:
+                for r in keep:
+                    f.write(json.dumps(r) + "\n")
         log_event("info", f"retention pruned {removed} old history records")
     return removed
 
@@ -437,13 +506,22 @@ def evaluate_alerts(live):
     found = {}
     last_ok = state["last_success"]
     if not last_ok or time.time() - last_ok > a["gateway_offline_minutes"] * 60:
-        found["gateway_offline"] = ("critical", f"Gateway offline — no successful PVS6 poll for over {a['gateway_offline_minutes']} min. Last error: {state['last_error'] or 'none yet'}")
+        found["gateway_offline"] = ("critical", f"Gateway offline — no successful PVS6 update for over {a['gateway_offline_minutes']} min. Last error: {state['last_error'] or 'none yet'}")
     if live:
         mins = now.hour * 60 + now.minute
         if a["low_production_enabled"] and hhmm(a["low_production_start"]) <= mins <= hhmm(a["low_production_end"]) and live["pv_kw"] < a["low_production_kw"]:
             found["low_production"] = ("warning", f"Low production: {live['pv_kw']:.2f} kW between {a['low_production_start']}–{a['low_production_end']} (threshold {a['low_production_kw']} kW)")
         expected = int(config.get("expected_panels") or 0)
-        if a["missing_inverters_enabled"] and len(live["panels"]) < expected:
+        if live["panels"]:
+            state["panels_seen"] = True
+        # Startup race: alert evaluation can run before the first
+        # device-list fetch returns, firing "0 of N panels" for ~30 s on
+        # every restart. Suppress until panels have been seen once or a
+        # 2-minute grace expires (then it is a real problem).
+        startup_grace = (not state.get("panels_seen")
+                         and time.time() - STARTED < 120)
+        if (a["missing_inverters_enabled"] and not startup_grace
+                and len(live["panels"]) < expected):
             found["missing_inverters"] = ("critical", f"Missing inverters: {len(live['panels'])} of {expected} panels reporting")
         if live["pv_kw"] > 0.3 and live.get("pvs_time"):
             stale = [p for p in live["panels"]
@@ -644,6 +722,7 @@ def sense_public():
                            "devices": {n: round(v, 3) for n, v in
                                        sorted(b["devices"].items(), key=lambda x: -x[1])[:4]}})
     return {"ok": _sense["ok"], "configured": sense_configured(),
+            "enabled": bool((config.get("sense") or {}).get("enabled")),
             "missing": sense_missing(),
             "error": _sense["error"], "ts": _sense["ts"],
             "home_w": _sense["home_w"], "solar_w": _sense["solar_w"],
@@ -1294,7 +1373,167 @@ def sense_streamer():
 # ---------------- solar forecast (Forecast.Solar) ----------------
 
 _fc_cache = {"key": None, "ts": 0, "data": None}
+_fc_estimate_cache = {"key": None, "ts": 0, "data": None}
+_fc_failure = {"key": None, "ts": 0, "retry_after": 0, "error": "", "status": None}
+_fc_disk_loaded = False
+_fc_lock = threading.Lock()  # coalesces concurrent /api/forecast fetches
 _geo_cache = {}
+_geo_disk_loaded = False
+FC_FRESH_SECONDS = 1800       # serve disk/memory cache without fetching
+FC_429_BACKOFF_SECONDS = 900  # Forecast.Solar free tier: wait 15 min
+FC_FAIL_BACKOFF_SECONDS = 300
+
+
+def _atomic_write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+def _fc_load_disk():
+    """Load last good forecast + failure backoff once per process, so a
+    restart neither refetches a fresh forecast nor retries into a 429."""
+    global _fc_disk_loaded
+    if _fc_disk_loaded:
+        return
+    _fc_disk_loaded = True
+    try:
+        with open(FC_CACHE_PATH) as f:
+            d = json.load(f)
+    except Exception:
+        return
+    if not isinstance(d, dict):
+        return
+    if isinstance(d.get("data"), dict) and d.get("key"):
+        _fc_cache.update({"key": d["key"], "ts": d.get("ts") or 0,
+                          "data": d["data"]})
+    if isinstance(d.get("failure"), dict) and d["failure"].get("key"):
+        _fc_failure.update(d["failure"])
+
+
+def _fc_save_disk():
+    try:
+        _atomic_write_json(FC_CACHE_PATH, {
+            "key": _fc_cache["key"], "ts": _fc_cache["ts"],
+            "data": _fc_cache["data"], "failure": dict(_fc_failure)})
+    except Exception:
+        pass
+
+
+def _geo_load_disk():
+    global _geo_disk_loaded
+    if _geo_disk_loaded:
+        return
+    _geo_disk_loaded = True
+    try:
+        with open(GEO_CACHE_PATH) as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            _geo_cache.update({k: v for k, v in d.items()
+                               if isinstance(v, dict) and "lat" in v})
+    except Exception:
+        pass
+
+
+def _retry_after_seconds(e, now):
+    headers = getattr(e, "headers", None) or getattr(e, "hdrs", None)
+    raw = None
+    if headers is not None:
+        try:
+            raw = headers.get("Retry-After")
+        except Exception:
+            raw = None
+    if raw is None:
+        return None
+    raw = str(raw).strip()
+    try:
+        secs = float(raw)
+    except Exception:
+        try:
+            from email.utils import parsedate_to_datetime
+            when = parsedate_to_datetime(raw)
+            if when.tzinfo is None:
+                from datetime import timezone
+                when = when.replace(tzinfo=timezone.utc)
+            secs = when.timestamp() - now
+        except Exception:
+            return None
+    if secs <= 0:
+        return None
+    return min(secs, 7200)  # respect the server, but never wedge for hours
+
+
+def _fc_record_failure(key, e, now):
+    status = getattr(e, "code", None) or getattr(e, "status", None)
+    if status is None and "429" in str(e):
+        status = 429
+    delay = _retry_after_seconds(e, now)
+    if delay is None:
+        delay = (FC_429_BACKOFF_SECONDS if status == 429
+                 else FC_FAIL_BACKOFF_SECONDS)
+    _fc_failure.update({"key": key, "ts": now, "retry_after": now + delay,
+                        "error": str(e)[:160], "status": status})
+    _fc_save_disk()
+    return dict(_fc_failure)
+
+
+def _fc_failure_active(key, now):
+    if (_fc_failure.get("key") == key
+            and (_fc_failure.get("retry_after") or 0) > now):
+        return dict(_fc_failure)
+    return None
+
+
+def _fc_clock(ts):
+    return datetime.fromtimestamp(ts).strftime("%I:%M %p").lstrip("0")
+
+
+def _fc_annotate(data, now, stale=False, failure=None):
+    """Copy a cached/estimate payload for serving: source, age, stale and
+    retry fields, with expected-now recomputed for the current time."""
+    out = json.loads(json.dumps(data))
+    fetched = out.get("fetched") or now
+    out.setdefault("source", "forecast_solar")
+    out["source_label"] = ("estimate (Open-Meteo)"
+                           if out["source"] == "open_meteo_estimate"
+                           else "Forecast.Solar")
+    out["stale"] = bool(stale)
+    out["age_seconds"] = max(0, int(now - fetched))
+    out["last_updated"] = fetched
+    if failure:
+        out["retry_after"] = failure.get("retry_after")
+        out["next_retry_ts"] = failure.get("retry_after")
+        out["refresh_error"] = failure.get("error") or ""
+    if out["source"] == "forecast_solar":
+        today_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+        for dday in out.get("days") or []:
+            if dday.get("date") != today_str or not dday.get("points"):
+                continue
+            pts = sorted(dday["points"], key=lambda x: x["ts"])
+            expected = None
+            for a, b in zip(pts, pts[1:]):
+                if a["ts"] <= now <= b["ts"] and b["ts"] > a["ts"]:
+                    expected = round(a["w"] + (b["w"] - a["w"])
+                                     * (now - a["ts"]) / (b["ts"] - a["ts"]))
+                    break
+            if expected is None:
+                expected = pts[-1]["w"] if now > pts[-1]["ts"] else pts[0]["w"]
+            out["expected_now_w"] = expected
+            if all(p.get("wh") is not None for p in pts):
+                elapsed = sum(p["wh"] for p in pts if p["ts"] <= now) / 1000.0
+                out["remaining_today_kwh"] = round(
+                    max(0.0, (dday.get("total_kwh") or 0) - elapsed), 2)
+    return out
+
+
+def _fc_usable(data, now):
+    """A cached forecast is usable while it still covers today or later."""
+    if not data or not data.get("ok"):
+        return False
+    today_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    return any((d.get("date") or "") >= today_str
+               for d in data.get("days") or [])
 
 
 def _ssl_context():
@@ -1330,6 +1569,7 @@ def _http_json(url, timeout=12):
 
 
 def _geocode(zip5):
+    _geo_load_disk()
     if zip5 in _geo_cache:
         return _geo_cache[zip5]
     d = _http_json(f"https://api.zippopotam.us/us/{zip5}")
@@ -1337,6 +1577,10 @@ def _geocode(zip5):
     out = {"lat": float(p["latitude"]), "lon": float(p["longitude"]),
            "place": p.get("place name", ""), "state": p.get("state abbreviation", "")}
     _geo_cache[zip5] = out
+    try:
+        _atomic_write_json(GEO_CACHE_PATH, _geo_cache)
+    except Exception:
+        pass
     return out
 
 
@@ -1362,8 +1606,9 @@ def _om_daily(lat, lon):
     h = d.get("hourly") or {}
     out = {}
     for t, v in zip(h.get("time") or [], h.get("shortwave_radiation") or []):
+        out.setdefault(t[:10], 0.0)
         if v:
-            out[t[:10]] = out.get(t[:10], 0.0) + v / 1000.0
+            out[t[:10]] += v / 1000.0
     return {k: round(v, 3) for k, v in out.items()}
 
 
@@ -1413,48 +1658,287 @@ def record_forecasts(out_days):
         _fc_hist_save(hist)
 
 
+def _actual_production_for_day(records, day, now_dt):
+    """Production actual for one local calendar day, with coverage state.
+
+    Returns (actual_kwh_or_None, status, source), where status is
+    "complete", "partial", or "missing".  A consumption-only backfill
+    record is not production evidence: its pv_kwh is null, so a day the
+    dashboard was off stays missing instead of rendering as a real zero.
+    SunStrong hourly backfill (pv_kwh) is production evidence and is
+    picked up automatically once it lands.
+
+    Energy accounting avoids double-counting: backfilled hours add their
+    explicit pv_kwh; live records add lifetime-counter deltas only over
+    short (<=2 h) consecutive segments, so a counter jump across an
+    unrecorded gap is not silently allocated to this day (and cannot
+    double-count backfilled hours inside that gap).  Live records with
+    pv_kw but no lifetime counter (e.g. Sense solar fallback) integrate
+    over short segments instead.
+    """
+    day_start = datetime.combine(day, datetime.min.time())
+    day_end = day_start + timedelta(days=1)
+    lo, hi = day_start.timestamp(), day_end.timestamp()
+    prod = []
+    for r in records:
+        ts = r.get("ts")
+        if ts is None or not (lo <= ts < hi):
+            continue
+        if r.get("backfill"):
+            if r.get("pv_kwh") is not None:
+                prod.append(r)
+        elif r.get("pv_lifetime_kwh") is not None or r.get("pv_kw") is not None:
+            prod.append(r)
+    if not prod:
+        return None, "missing", "none"
+    prod.sort(key=lambda r: r["ts"])
+
+    energy = 0.0
+    sources = set()
+    # Coverage intervals [start, end] of production evidence, for the
+    # complete/partial call.  A backfilled hour covers its hour; a live
+    # record covers until the next live record when that is <=2 h away.
+    cover = []
+    for r in prod:
+        if r.get("backfill"):
+            energy += r.get("pv_kwh") or 0.0
+            sources.add("sense_backfill"
+                        if r.get("pv_source") == "sense_cloud"
+                        else "backfill")
+            cover.append((r["ts"], r["ts"] + 3600))
+    live = [r for r in prod if not r.get("backfill")]
+    if live:
+        sources.add("live")
+    for a, b in zip(live, live[1:]):
+        dt = b["ts"] - a["ts"]
+        if dt <= 0 or dt > 7200:
+            cover.append((a["ts"], a["ts"]))
+            continue
+        cover.append((a["ts"], b["ts"]))
+        if a.get("pv_lifetime_kwh") is not None and b.get("pv_lifetime_kwh") is not None:
+            energy += max(0.0, b["pv_lifetime_kwh"] - a["pv_lifetime_kwh"])
+        elif a.get("pv_kw") is not None and b.get("pv_kw") is not None:
+            energy += max(0.0, (a["pv_kw"] + b["pv_kw"]) / 2.0) * dt / 3600.0
+    if live:
+        cover.append((live[-1]["ts"], live[-1]["ts"]))
+
+    if day >= now_dt.date():
+        status = "partial"  # today (or future): actual is so-far only
+    else:
+        # Complete only when production evidence spans essentially the
+        # whole day with no gap over 2 h.  Anything less (dashboard
+        # started/stopped mid-day, long outage) is partial, however
+        # plausible the summed value looks.
+        cover.sort()
+        merged = []
+        for a, b in cover:
+            if merged and a <= merged[-1][1] + 7200:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        complete = (len(merged) == 1 and merged[0][0] <= lo + 1800
+                    and merged[0][1] >= hi - 1800)
+        status = "complete" if complete else "partial"
+    source = ("mixed" if len(sources) > 1 else
+              next(iter(sources)) if sources else "none")
+    return round(energy, 3), status, source
+
+
 def forecast_vs_actual(days=10):
-    """Last `days` days of forecast vs actual production. Forecasts come
-    from the snapshots recorded by record_forecasts (nothing is backfilled
-    or invented: days before tracking started simply have no forecast).
-    Actuals are the PVS6 lifetime-counter deltas per day, same as History."""
+    """Last `days` days of forecast vs actual production.
+
+    Forecasts come from the snapshots recorded by record_forecasts
+    (nothing is backfilled or invented).  Each row states plainly what
+    is missing and why: forecast_status/forecast_missing_reason
+    ("predates_tracking" only when the date is before the first
+    recorded forecast capture, otherwise "not_recorded" — e.g. the
+    dashboard was off) and actual_status ("complete" / "partial" /
+    "missing"; missing actuals are null, never zero).
+    """
     hist = _fc_hist_load()
-    today = datetime.now().date()
+    now_dt = datetime.now()
+    today = now_dt.date()
     start = today - timedelta(days=days - 1)
     recs = read_history()
-    actual = {}
-    if recs:
-        for d in daily_totals(recs, datetime.combine(start, datetime.min.time()),
-                              datetime.now()):
-            actual[d["date"]] = d["generated_kwh"]
+    captures = [e[k] for e in hist.values() if isinstance(e, dict)
+                for k in ("ahead_on", "same_on") if e.get(k)]
+    tracking_since = min(captures) if captures else (
+        min(hist.keys()) if hist else None)
     rows = []
     for i in range(days):
-        ds = (start + timedelta(days=i)).isoformat()
+        day = start + timedelta(days=i)
+        ds = day.isoformat()
         e = hist.get(ds) or {}
         fc = e.get("ahead")
         kind = "day-ahead" if fc is not None else None
         if fc is None:
             fc = e.get("same")
             kind = "same-day" if fc is not None else None
+        if fc is not None:
+            fc_status, fc_reason = "recorded", None
+        elif tracking_since and ds < tracking_since:
+            fc_status, fc_reason = "missing", "predates_tracking"
+        else:
+            fc_status, fc_reason = "missing", "not_recorded"
+        actual, actual_status, actual_source = _actual_production_for_day(
+            recs, day, now_dt)
         rows.append({"date": ds, "forecast_kwh": fc, "forecast_kind": kind,
-                     "actual_kwh": actual.get(ds),
+                     "forecast_status": fc_status,
+                     "forecast_missing_reason": fc_reason,
+                     "actual_kwh": actual, "actual_status": actual_status,
+                     "actual_source": actual_source,
                      "today": ds == today.isoformat()})
-    return {"rows": rows,
-            "tracking_since": min(hist.keys()) if hist else None}
+    return {"rows": rows, "tracking_since": tracking_since}
+
+
+def _build_week_month(om, fs_by_date, kwp, today_str):
+    """Week/month bars: Forecast.Solar days where available, otherwise
+    Open-Meteo radiation x system size x performance ratio. With an
+    empty fs_by_date every future day is an Open-Meteo estimate."""
+    factor = kwp * 0.85
+    base = datetime.now().date()
+    week = []
+    for i in range(7):
+        ds = (base + timedelta(days=i)).strftime("%Y-%m-%d")
+        if ds in fs_by_date:
+            week.append({"date": ds, "kwh": fs_by_date[ds], "source": "solar"})
+        elif ds in om:
+            week.append({"date": ds, "kwh": round(om[ds] * factor, 2),
+                         "source": "estimate"})
+    if len(week) < 3:
+        week = None
+    first = base.replace(day=1)
+    nxt = (first.replace(day=28) + timedelta(days=4)).replace(day=1)
+    actuals = {}
+    try:
+        for row in daily_totals(read_history(),
+                                datetime(first.year, first.month, 1),
+                                datetime(nxt.year, nxt.month, 1)):
+            actuals[row["date"]] = row["generated_kwh"]
+    except Exception:
+        pass
+    horizon_vals = []
+    cur2 = first
+    while cur2 < nxt:
+        ds2 = cur2.strftime("%Y-%m-%d")
+        if ds2 >= today_str:
+            if ds2 in fs_by_date:
+                horizon_vals.append(fs_by_date[ds2])
+            elif ds2 in om:
+                horizon_vals.append(round(om[ds2] * factor, 2))
+        cur2 += timedelta(days=1)
+    typical = round(sum(horizon_vals) / len(horizon_vals), 2) if horizon_vals else None
+    mdays = []
+    m = {"actual_kwh": 0.0, "forecast_kwh": 0.0, "typical_kwh": 0.0, "total_kwh": 0.0}
+    cur = first
+    while cur < nxt:
+        ds = cur.strftime("%Y-%m-%d")
+        if ds < today_str:
+            v = actuals.get(ds)
+            row = {"date": ds, "kwh": v, "kind": "actual"}
+            if v:
+                m["actual_kwh"] += v
+        elif ds in fs_by_date:
+            row = {"date": ds, "kwh": fs_by_date[ds], "kind": "forecast"}
+            m["forecast_kwh"] += row["kwh"]
+        elif ds in om:
+            row = {"date": ds, "kwh": round(om[ds] * factor, 2), "kind": "estimate"}
+            m["forecast_kwh"] += row["kwh"]
+        elif typical:
+            row = {"date": ds, "kwh": typical, "kind": "typical"}
+            m["typical_kwh"] += typical
+        else:
+            row = {"date": ds, "kwh": None, "kind": "nodata"}
+        if row["kwh"]:
+            m["total_kwh"] += row["kwh"]
+        mdays.append(row)
+        cur += timedelta(days=1)
+    month = {"days": mdays,
+             "actual_kwh": round(m["actual_kwh"], 2),
+             "forecast_kwh": round(m["forecast_kwh"], 2),
+             "typical_kwh": round(m["typical_kwh"], 2),
+             "total_kwh": round(m["total_kwh"], 2)}
+    return week, month
+
+
+def _om_estimate_forecast(key, zip5, tilt, az_compass, kwp, geo, now, failure):
+    """Daily estimate from Open-Meteo radiation when Forecast.Solar is
+    unavailable and no usable cache exists. Deliberately NOT passed to
+    record_forecasts: estimates must not pollute forecast grading."""
+    om = _om_daily(geo["lat"], geo["lon"])
+    factor = kwp * 0.85
+    today_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    dates = [d for d in sorted(om) if d >= today_str][:2]
+    if not dates:
+        raise ValueError("Open-Meteo returned no upcoming days")
+    out_days = [{"date": ds, "total_kwh": round(om[ds] * factor, 2),
+                 "peak_w": None, "peak_ts": None, "points": [],
+                 "source": "estimate"} for ds in dates]
+    try:
+        week, month = _build_week_month(om, {}, kwp, today_str)
+    except Exception:
+        week, month = None, None
+    data = {"ok": True, "zip": zip5, "place": geo.get("place", ""),
+            "state": geo.get("state", ""), "lat": geo["lat"], "lon": geo["lon"],
+            "tilt": tilt, "azimuth": az_compass, "kwp": kwp, "fetched": now,
+            "days": out_days, "expected_now_w": None,
+            "remaining_today_kwh": None, "week": week, "month": month,
+            "source": "open_meteo_estimate", "estimate": True}
+    _fc_estimate_cache.update({"key": key, "ts": now, "data": data})
+    return _fc_annotate(data, now, stale=False, failure=failure)
+
+
+def _fc_fallback(key, zip5, tilt, az_compass, kwp, geo_hint, now, failure,
+                 allow_geocode=True):
+    """Serve stale cache, else a cached/fresh Open-Meteo estimate, else a
+    plain error. Never hits Forecast.Solar (caller owns backoff)."""
+    if _fc_cache["key"] == key and _fc_usable(_fc_cache["data"], now):
+        return _fc_annotate(_fc_cache["data"], now, stale=True,
+                            failure=failure)
+    if (_fc_estimate_cache["key"] == key and _fc_estimate_cache["data"]
+            and now - _fc_estimate_cache["ts"] < FC_FRESH_SECONDS
+            and _fc_usable(_fc_estimate_cache["data"], now)):
+        return _fc_annotate(_fc_estimate_cache["data"], now, stale=False,
+                            failure=failure)
+    geo = geo_hint
+    if geo is None:
+        _geo_load_disk()
+        geo = _geo_cache.get(zip5)
+    err = (failure or {}).get("error") or "Forecast.Solar unavailable"
+    try:
+        if geo is None:
+            if not allow_geocode:
+                raise ValueError(err)
+            geo = _geocode(zip5)
+        return _om_estimate_forecast(key, zip5, tilt, az_compass, kwp,
+                                     geo, now, failure)
+    except Exception as e:
+        retry = (failure or {}).get("retry_after")
+        msg = f"Forecast unavailable right now: {err[:120]}"
+        if retry:
+            msg += f" Retrying after {_fc_clock(retry)}."
+        return {"ok": False, "error": "fetch_failed", "message": msg,
+                "retry_after": retry, "next_retry_ts": retry,
+                "source": None, "source_label": None}
 
 
 def get_forecast():
     """Expected production from Forecast.Solar (free, no key) for the ZIP in
-    Settings. Cached 30 minutes; serves the last good result if a fetch fails."""
+    Settings. Last good result persists in forecast_cache.json: served
+    fresh for 30 min across restarts, stale (labelled, with age) when a
+    refresh fails. Failures back off (Retry-After, else 15 min on 429 /
+    5 min otherwise, persisted) instead of retrying on every page load;
+    with no usable cache an Open-Meteo daily estimate is served, clearly
+    labelled and never recorded for forecast-vs-actual grading."""
     fc = config.get("forecast") or {}
     zip5 = str(fc.get("zip") or "").strip()
     if not (len(zip5) == 5 and zip5.isdigit()):
         return {"ok": False, "error": "no_zip",
-                "message": "Add your ZIP code in Settings → Solar forecast to turn on the forecast."}
+                "message": "Add your ZIP code in Settings → Solar forecast card to turn on the forecast."}
     kwp = system_specs()["capacity_kw"]
     if kwp <= 0:
         return {"ok": False, "error": "no_capacity",
-                "message": "Set your system size in Settings → Connection (system size in kW, or panel watts + expected panels) to turn on the forecast."}
+                "message": "Set your system size in Settings → PVS6 gateway card (system size in kW, or panel watts + expected panels) to turn on the forecast."}
     try:
         tilt = float(fc.get("tilt") or 35)
     except Exception:
@@ -1464,145 +1948,569 @@ def get_forecast():
     except Exception:
         az_compass = 180.0
     key = f"{zip5}|{tilt}|{az_compass}|{kwp}"
-    now = time.time()
-    if _fc_cache["key"] == key and _fc_cache["data"] and now - _fc_cache["ts"] < 1800:
-        return _fc_cache["data"]
-    try:
-        g = _geocode(zip5)
-        az_api = az_compass - 180.0  # Forecast.Solar azimuth: 0 = south, -90 = east, 90 = west
-        url = (f"https://api.forecast.solar/estimate/{g['lat']}/{g['lon']}"
-               f"/{tilt:g}/{az_api:g}/{kwp:g}")
-        d = _http_json(url)
-        res = d.get("result") or {}
-        watts = res.get("watts") or {}
-        wh_period = res.get("watt_hours_period") or {}
-        wh_day = res.get("watt_hours_day") or {}
-
-        def to_ts(s):
-            return time.mktime(time.strptime(s, "%Y-%m-%d %H:%M:%S"))
-
-        by_day = {}
-        for s, w in watts.items():
-            by_day.setdefault(s[:10], []).append(
-                {"ts": to_ts(s), "w": w, "wh": wh_period.get(s)})
-        out_days = []
-        for date in sorted(by_day):
-            pts = sorted(by_day[date], key=lambda x: x["ts"])
-            peak = max(pts, key=lambda x: x["w"]) if pts else {"w": 0, "ts": None}
-            out_days.append({"date": date,
-                             "total_kwh": round((wh_day.get(date) or 0) / 1000.0, 2),
-                             "peak_w": peak["w"], "peak_ts": peak["ts"],
-                             "points": pts})
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        expected_now = None
-        remaining = None
-        for dday in out_days:
-            if dday["date"] == today_str:
-                pts = dday["points"]
-                for i in range(len(pts) - 1):
-                    a, b = pts[i], pts[i + 1]
-                    if a["ts"] <= now <= b["ts"] and b["ts"] > a["ts"]:
-                        expected_now = round(a["w"] + (b["w"] - a["w"]) * (now - a["ts"]) / (b["ts"] - a["ts"]))
-                        break
-                if expected_now is None and pts:
-                    expected_now = pts[-1]["w"] if now > pts[-1]["ts"] else pts[0]["w"]
-                elapsed = sum(v for s, v in wh_period.items()
-                              if s[:10] == today_str and to_ts(s) <= now) / 1000.0
-                remaining = round(max(0.0, dday["total_kwh"] - elapsed), 2)
-        record_forecasts(out_days)
-        # week + month: Forecast.Solar covers today/tomorrow precisely; days
-        # beyond that are estimated from Open-Meteo radiation, scaled by the
-        # ratio between the two services for today (fallback: tomorrow, then
-        # a plain system-efficiency factor).
-        week = None
-        month = None
+    with _fc_lock:  # concurrent page loads coalesce into one fetch
+        _fc_load_disk()
+        now = time.time()
+        if (_fc_cache["key"] == key and _fc_cache["data"]
+                and now - _fc_cache["ts"] < FC_FRESH_SECONDS
+                and _fc_usable(_fc_cache["data"], now)):
+            return _fc_annotate(_fc_cache["data"], now, stale=False)
+        geo_hint = None
+        if _fc_cache["data"] and _fc_cache["data"].get("zip") == zip5:
+            d0 = _fc_cache["data"]
+            if d0.get("lat") is not None and d0.get("lon") is not None:
+                geo_hint = {"lat": d0["lat"], "lon": d0["lon"],
+                            "place": d0.get("place", ""),
+                            "state": d0.get("state", "")}
+        failure = _fc_failure_active(key, now)
+        if failure:
+            return _fc_fallback(key, zip5, tilt, az_compass, kwp,
+                                geo_hint, now, failure)
         try:
-            om = _om_daily(g["lat"], g["lon"])
-            fs_by_date = {d["date"]: d["total_kwh"] for d in out_days}
-            # Physics estimate for the days Forecast.Solar doesn't cover:
-            # radiation (kWh/m^2) x system size (kWp) x performance ratio.
-            # (A ratio calibration against Forecast.Solar's today was tried
-            # and dropped: the two weather models disagree too much on cloudy
-            # days, which blew the scaling factor up.)
-            factor = kwp * 0.85
-            base = datetime.now().date()
-            week = []
-            for i in range(7):
-                ds = (base + timedelta(days=i)).strftime("%Y-%m-%d")
-                if ds in fs_by_date:
-                    week.append({"date": ds, "kwh": fs_by_date[ds], "source": "solar"})
-                elif om.get(ds):
-                    week.append({"date": ds, "kwh": round(om[ds] * factor, 2), "source": "estimate"})
-            if len(week) < 3:
-                week = None
-            first = base.replace(day=1)
-            nxt = (first.replace(day=28) + timedelta(days=4)).replace(day=1)
-            actuals = {}
-            try:
-                for row in daily_totals(read_history(),
-                                        datetime(first.year, first.month, 1),
-                                        datetime(nxt.year, nxt.month, 1)):
-                    actuals[row["date"]] = row["generated_kwh"]
-            except Exception:
-                pass
-            horizon_vals = []
-            cur2 = first
-            while cur2 < nxt:
-                ds2 = cur2.strftime("%Y-%m-%d")
-                if ds2 >= today_str:
-                    if ds2 in fs_by_date:
-                        horizon_vals.append(fs_by_date[ds2])
-                    elif om.get(ds2):
-                        horizon_vals.append(round(om[ds2] * factor, 2))
-                cur2 += timedelta(days=1)
-            typical = round(sum(horizon_vals) / len(horizon_vals), 2) if horizon_vals else None
-            mdays = []
-            m = {"actual_kwh": 0.0, "forecast_kwh": 0.0, "typical_kwh": 0.0, "total_kwh": 0.0}
-            cur = first
-            while cur < nxt:
-                ds = cur.strftime("%Y-%m-%d")
-                if ds < today_str:
-                    v = actuals.get(ds)
-                    row = {"date": ds, "kwh": v, "kind": "actual"}
-                    if v:
-                        m["actual_kwh"] += v
-                elif ds in fs_by_date:
-                    row = {"date": ds, "kwh": fs_by_date[ds], "kind": "forecast"}
-                    m["forecast_kwh"] += row["kwh"]
-                elif om.get(ds):
-                    row = {"date": ds, "kwh": round(om[ds] * factor, 2), "kind": "estimate"}
-                    m["forecast_kwh"] += row["kwh"]
-                elif typical:
-                    row = {"date": ds, "kwh": typical, "kind": "typical"}
-                    m["typical_kwh"] += typical
-                else:
-                    row = {"date": ds, "kwh": None, "kind": "nodata"}
-                if row["kwh"]:
-                    m["total_kwh"] += row["kwh"]
-                mdays.append(row)
-                cur += timedelta(days=1)
-            month = {"days": mdays,
-                     "actual_kwh": round(m["actual_kwh"], 2),
-                     "forecast_kwh": round(m["forecast_kwh"], 2),
-                     "typical_kwh": round(m["typical_kwh"], 2),
-                     "total_kwh": round(m["total_kwh"], 2)}
-        except Exception:
+            g = _geocode(zip5)
+        except Exception as e:
+            failure = _fc_record_failure(key, e, now)
+            return _fc_fallback(key, zip5, tilt, az_compass, kwp,
+                                geo_hint, now, failure, allow_geocode=False)
+        try:
+            az_api = az_compass - 180.0  # Forecast.Solar azimuth: 0 = south, -90 = east, 90 = west
+            url = (f"https://api.forecast.solar/estimate/{g['lat']}/{g['lon']}"
+                   f"/{tilt:g}/{az_api:g}/{kwp:g}")
+            d = _http_json(url)
+            res = d.get("result") or {}
+            watts = res.get("watts") or {}
+            wh_period = res.get("watt_hours_period") or {}
+            wh_day = res.get("watt_hours_day") or {}
+            if not wh_day:
+                raise ValueError("Forecast.Solar returned no daily totals")
+
+            def to_ts(s):
+                return time.mktime(time.strptime(s, "%Y-%m-%d %H:%M:%S"))
+
+            by_day = {}
+            for s, w in watts.items():
+                by_day.setdefault(s[:10], []).append(
+                    {"ts": to_ts(s), "w": w, "wh": wh_period.get(s)})
+            out_days = []
+            for date in sorted(by_day):
+                pts = sorted(by_day[date], key=lambda x: x["ts"])
+                peak = max(pts, key=lambda x: x["w"]) if pts else {"w": 0, "ts": None}
+                out_days.append({"date": date,
+                                 "total_kwh": round((wh_day.get(date) or 0) / 1000.0, 2),
+                                 "peak_w": peak["w"], "peak_ts": peak["ts"],
+                                 "points": pts})
+            # Days Forecast.Solar totals but gives no hourly points for
+            # still belong in the payload (today/tomorrow strip).
+            for date in sorted(wh_day):
+                if date not in by_day:
+                    out_days.append({"date": date,
+                                     "total_kwh": round((wh_day.get(date) or 0) / 1000.0, 2),
+                                     "peak_w": None, "peak_ts": None,
+                                     "points": []})
+            out_days.sort(key=lambda x: x["date"])
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            record_forecasts(out_days)
+            # week + month beyond Forecast.Solar's horizon: Open-Meteo
+            # radiation estimate (see _build_week_month).
             week = None
             month = None
-        data = {"ok": True, "zip": zip5, "place": g["place"], "state": g["state"],
-                "lat": g["lat"], "lon": g["lon"], "tilt": tilt, "azimuth": az_compass,
-                "kwp": kwp, "fetched": now, "days": out_days,
-                "expected_now_w": expected_now, "remaining_today_kwh": remaining,
-                "week": week, "month": month}
-        _fc_cache.update({"key": key, "ts": now, "data": data})
-        return data
-    except Exception as e:
-        if _fc_cache["key"] == key and _fc_cache["data"]:
-            stale = dict(_fc_cache["data"])
-            stale["stale"] = True
-            return stale
-        return {"ok": False, "error": "fetch_failed",
-                "message": f"Forecast unavailable right now: {str(e)[:160]}"}
+            try:
+                om = _om_daily(g["lat"], g["lon"])
+                fs_by_date = {d["date"]: d["total_kwh"] for d in out_days}
+                week, month = _build_week_month(om, fs_by_date, kwp, today_str)
+            except Exception:
+                week = None
+                month = None
+            data = {"ok": True, "zip": zip5, "place": g["place"], "state": g["state"],
+                    "lat": g["lat"], "lon": g["lon"], "tilt": tilt, "azimuth": az_compass,
+                    "kwp": kwp, "fetched": now, "days": out_days,
+                    "expected_now_w": None, "remaining_today_kwh": None,
+                    "week": week, "month": month,
+                    "source": "forecast_solar", "estimate": False}
+            _fc_cache.update({"key": key, "ts": now, "data": data})
+            _fc_failure.update({"key": None, "ts": 0, "retry_after": 0,
+                                "error": "", "status": None})
+            _fc_save_disk()
+            return _fc_annotate(data, now, stale=False)
+        except Exception as e:
+            failure = _fc_record_failure(key, e, now)
+            return _fc_fallback(key, zip5, tilt, az_compass, kwp,
+                                g, now, failure)
+
+# ---------------- PVS6 WebSocket live stream (v2.9.5 candidate) ----------------
+# Alternative to gentle polling: after one authenticated HTTPS request
+# that switches the gateway's telemetry stream on, the PVS6 pushes
+# livedata JSON about once a second over a persistent WebSocket
+# (ws://<host>:9002, no auth on the stream itself). No repeated
+# livedata requests, logins, or TLS handshakes. The device list is
+# still fetched at most hourly for panels/lifetime/supervisor, and
+# reconnects back off 15/30/60 minutes exactly like poll failures —
+# deliberately unlike fast-retrying reference clients, because the
+# whole point is to leave a fragile gateway alone when it is down.
+# Stdlib only: the Sense stream's websocket-client package is optional
+# on the Mac, so this client speaks RFC 6455 over a raw socket.
+
+PVS_WS_STALE_SECONDS = 90
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_ws_gen = 0
+_ws_client = None
+_ws_last_broadcast = 0.0
+
+
+def pvs_connection_mode():
+    return ("websocket" if str(config.get("pvs_connection_mode") or "").lower()
+            == "websocket" else "poll")
+
+
+class PVSWebSocketError(Exception):
+    pass
+
+
+class PVSWebSocketClient:
+    """Minimal RFC 6455 client for the PVS6 telemetry stream.
+
+    Calls on_params(dict) for each {"notification": "power", ...}
+    message, on_failure(error, delay_seconds, next_retry_ts) after
+    each failed attempt or dropped connection, and
+    on_state(state) with "connecting"/"connected". run() blocks
+    until stop() is called; reconnects use the gentle-polling
+    backoff ladder, never a fast retry."""
+
+    def __init__(self, host, port=9002, on_params=None, on_failure=None,
+                 on_state=None, enable_callback=None,
+                 backoff=PVS_FAILURE_BACKOFF,
+                 stale_seconds=PVS_WS_STALE_SECONDS, connect_timeout=10):
+        self.host, self.port = host, int(port)
+        self.on_params = on_params or (lambda params: None)
+        self.on_failure = on_failure or (lambda e, d, nxt: None)
+        self.on_state = on_state or (lambda s: None)
+        self.enable_callback = enable_callback
+        self.backoff = tuple(backoff) or PVS_FAILURE_BACKOFF
+        self.stale_seconds = stale_seconds
+        self.connect_timeout = connect_timeout
+        self._stop = threading.Event()
+        self._sock = None
+        self._send_lock = threading.Lock()
+
+    def stop(self):
+        self._stop.set()
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    @property
+    def stopped(self):
+        return self._stop.is_set()
+
+    def run(self):
+        failures = 0
+        while not self._stop.is_set():
+            got_message = False
+            try:
+                self.on_state("connecting")
+                if self.enable_callback is not None:
+                    self.enable_callback()
+                got_message = self._connect_once()
+                if self._stop.is_set():
+                    break
+                raise PVSWebSocketError("stream closed by gateway")
+            except Exception as e:
+                if self._stop.is_set():
+                    break
+                if got_message:
+                    failures = 0
+                delay = self.backoff[min(failures, len(self.backoff) - 1)]
+                failures += 1
+                try:
+                    self.on_failure(e, delay, time.time() + delay)
+                except Exception:
+                    pass
+                self._stop.wait(delay)
+
+    # -- wire protocol --
+
+    def _connect_once(self):
+        """Connect, handshake, and read frames until close/error/stale.
+        Returns True if at least one power message arrived."""
+        sock = socket.create_connection((self.host, self.port),
+                                        timeout=self.connect_timeout)
+        self._sock = sock
+        got_message = False
+        try:
+            buf = self._handshake(sock)
+            self.on_state("connected")
+            last_frame = time.monotonic()
+            last_power = last_frame
+            last_ping = last_frame
+            frag_opcode, frag_payload = None, bytearray()
+            while not self._stop.is_set():
+                frame, buf = self._read_frame(sock, buf, last_power)
+                if frame is None:  # recv timed out; ping + re-check stale
+                    now = time.monotonic()
+                    if now - last_power > self.stale_seconds:
+                        raise PVSWebSocketError(
+                            f"stream stale (no power message for "
+                            f"{self.stale_seconds:g}s)")
+                    if now - last_ping >= 30:
+                        # Reference client (pypvs/aiohttp) heartbeats
+                        # every 30s; without client pings the PVS6
+                        # stopped pushing after ~2 minutes live.
+                        self._send_frame(sock, 0x9, b"hb")
+                        last_ping = now
+                    continue
+                last_frame = time.monotonic()
+                fin, opcode, payload = frame
+                if opcode == 0x9:      # ping -> pong, same payload
+                    self._send_frame(sock, 0xA, payload)
+                    continue
+                if opcode == 0xA:      # pong
+                    continue
+                if opcode == 0x8:      # close
+                    try:
+                        self._send_frame(sock, 0x8, payload[:2])
+                    except OSError:
+                        pass
+                    return got_message
+                if opcode in (0x1, 0x2):   # text / binary start
+                    frag_opcode, frag_payload = opcode, bytearray(payload)
+                elif opcode == 0x0:        # continuation
+                    if frag_opcode is None:
+                        raise PVSWebSocketError("continuation without start")
+                    frag_payload += payload
+                else:
+                    raise PVSWebSocketError(f"unknown opcode {opcode}")
+                if not fin:
+                    continue
+                message, frag_opcode = bytes(frag_payload), None
+                frag_payload = bytearray()
+                if message and opcode in (0x1, 0x0):
+                    try:
+                        data = json.loads(message.decode("utf-8", "replace"))
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if (isinstance(data, dict)
+                            and data.get("notification") == "power"
+                            and isinstance(data.get("params"), dict)):
+                        got_message = True
+                        last_power = time.monotonic()
+                        self.on_params(data["params"])
+            return got_message
+        finally:
+            if self._sock is sock:
+                self._sock = None
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _handshake(self, sock):
+        key = base64.b64encode(os.urandom(16)).decode()
+        host_hdr = self.host if self.port == 80 else f"{self.host}:{self.port}"
+        req = (f"GET / HTTP/1.1\r\nHost: {host_hdr}\r\n"
+               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+               "\r\n")
+        sock.sendall(req.encode())
+        sock.settimeout(self.connect_timeout)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise PVSWebSocketError("gateway closed during handshake")
+            buf += chunk
+            if len(buf) > 65536:
+                raise PVSWebSocketError("handshake response too large")
+        head, buf = buf.split(b"\r\n\r\n", 1)
+        lines = head.decode("latin-1").split("\r\n")
+        if " 101" not in lines[0]:
+            raise PVSWebSocketError(f"handshake refused: {lines[0][:120]}")
+        accept = ""
+        for line in lines[1:]:
+            if line.lower().startswith("sec-websocket-accept:"):
+                accept = line.split(":", 1)[1].strip()
+        expected = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+        if accept and accept != expected:
+            raise PVSWebSocketError("handshake accept key mismatch")
+        return buf
+
+    def _read_frame(self, sock, buf, last_frame):
+        """Return ((fin, opcode, payload), rest) or (None, buf) on a
+        recv timeout so the caller can check staleness/stop. Handles
+        frames split across TCP packets and coalesced frames."""
+        while True:
+            parsed = self._try_parse_frame(buf)
+            if parsed is not None:
+                return parsed
+            remaining = self.stale_seconds - (time.monotonic() - last_frame)
+            sock.settimeout(max(0.05, min(5.0, remaining)))
+            try:
+                chunk = sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                return None, buf
+            if not chunk:
+                raise PVSWebSocketError("connection closed by gateway")
+            buf += chunk
+
+    @staticmethod
+    def _try_parse_frame(buf):
+        if len(buf) < 2:
+            return None
+        fin = bool(buf[0] & 0x80)
+        opcode = buf[0] & 0x0F
+        masked = bool(buf[1] & 0x80)
+        length = buf[1] & 0x7F
+        pos = 2
+        if length == 126:
+            if len(buf) < pos + 2:
+                return None
+            length = int.from_bytes(buf[pos:pos + 2], "big")
+            pos += 2
+        elif length == 127:
+            if len(buf) < pos + 8:
+                return None
+            length = int.from_bytes(buf[pos:pos + 8], "big")
+            pos += 8
+        mask = b""
+        if masked:
+            if len(buf) < pos + 4:
+                return None
+            mask = buf[pos:pos + 4]
+            pos += 4
+        if len(buf) < pos + length:
+            return None
+        payload = bytearray(buf[pos:pos + length])
+        if masked:
+            for i in range(len(payload)):
+                payload[i] ^= mask[i % 4]
+        return (fin, opcode, bytes(payload)), buf[pos + length:]
+
+    def _send_frame(self, sock, opcode, payload=b""):
+        # Client frames must be masked (RFC 6455 section 5.3).
+        mask = os.urandom(4)
+        length = len(payload)
+        header = bytearray([0x80 | opcode])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header += length.to_bytes(2, "big")
+        else:
+            header.append(0x80 | 127)
+            header += length.to_bytes(8, "big")
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        with self._send_lock:
+            sock.sendall(bytes(header) + mask + masked)
+
+
+def _ws_time(v):
+    """Stream timestamps may be seconds or milliseconds."""
+    t = fnum(v)
+    if t is None:
+        return None
+    if t > time.time() + 365 * 86400:
+        t = t / 1000.0
+    return t
+
+
+def apply_ws_params(params):
+    """Merge one telemetry-stream message into the live state.
+
+    Sign convention identical to /vars livedata: net_p positive =
+    grid supplying (importing), so home = pv + net and dashboard
+    grid_kw (positive = exporting) = -net_p. User-verified
+    2026-12-30 (648 W solar + 362 W net = 1.01 kW home, grid in).
+    Consumption source follows Settings
+    exactly as in poll mode. History is written at most every
+    15 minutes and browsers are pushed at most once a second, so a
+    1-second stream does not become 1-second disk/SSE traffic."""
+    global _ws_last_broadcast
+    now = time.time()
+    pv_kw = fnum(params.get("pv_p"), 0.0) or 0.0
+    # net_p positive = importing; dashboard grid_kw positive = exporting.
+    net_kw = -(fnum(params.get("net_p"), 0.0) or 0.0)
+    site_load = fnum(params.get("site_load_p"))
+    sv = sense_fetch()
+    with lock:
+        live = dict(state.get("live") or {})
+    live.setdefault("panels", [])
+    live.setdefault("supervisor", {})
+    live.setdefault("meters", {})
+    live["pv_kw"] = pv_kw
+    live["pv_source"] = "pvs_ws"
+    live["solar_fallback"] = False
+    live["pv_lifetime_kwh"] = fnum(params.get("pv_en"),
+                                   live.get("pv_lifetime_kwh"))
+    live["net_lifetime_kwh"] = fnum(params.get("net_en"),
+                                    live.get("net_lifetime_kwh"))
+    live["home_lifetime_kwh"] = fnum(params.get("site_load_en"),
+                                     live.get("home_lifetime_kwh"))
+    live["pvs_time"] = _ws_time(params.get("time")) or live.get("pvs_time")
+    fetched = live.get("devices_fetched_at")
+    live["devices_stale"] = not fetched or now - fetched >= PVS_DEVICE_LIST_SECONDS
+    live["sense"] = sv
+    pvs_home = site_load if site_load is not None else pv_kw - net_kw
+    if sense_wanted() and sv.get("ok") and sv.get("home_w") is not None:
+        live["pvs_home_kw"] = pvs_home
+        live["pvs_grid_kw"] = net_kw
+        live["home_kw"] = round(sv["home_w"] / 1000.0, 3)
+        live["grid_kw"] = round(pv_kw - live["home_kw"], 3)
+        live["home_source"] = "sense"
+    else:
+        live["home_kw"] = pvs_home
+        live["grid_kw"] = net_kw
+        live["home_source"] = "pvs"
+        live["pvs_home_kw"] = pvs_home
+        live["pvs_grid_kw"] = net_kw
+    live["pvs_pv_kw"] = pv_kw
+    live["grid_dir"] = _grid_dir(live["grid_kw"])
+    history_live = None
+    with lock:
+        state["live"] = live
+        state["connected"] = True
+        state["last_poll"] = state["last_success"] = now
+        state["last_error"] = ""
+        state["consecutive_failures"] = 0
+        state["ws_state"] = "live"
+        state["ws_last_message"] = now
+        state["ws_next_retry"] = None
+        state["ws_messages"] = state.get("ws_messages", 0) + 1
+        if now - state.get("last_ws_history", 0) >= PVS_MIN_POLL_SECONDS:
+            state["last_ws_history"] = now
+            history_live = dict(live)
+    if history_live is not None:
+        try:
+            append_history(history_live)
+        except OSError:
+            pass
+        sense_observe(sv)
+        evaluate_alerts(live)
+    if now - _ws_last_broadcast >= 1.0:
+        _ws_last_broadcast = now
+        broadcast_status()
+    return live
+
+
+def _ws_on_failure(gen, error, delay, next_retry):
+    if gen != _ws_gen or pvs_connection_mode() != "websocket":
+        return
+    with lock:
+        state["connected"] = False
+        state["last_error"] = str(error)[:300]
+        state["last_poll"] = time.time()
+        state["poll_failures"] += 1
+        state["consecutive_failures"] = state.get("consecutive_failures", 0) + 1
+        state["ws_state"] = "backoff"
+        state["ws_next_retry"] = next_retry
+        state["next_poll_after"] = next_retry
+    log_event("error", f"PVS6 websocket failed: {error} "
+                       f"(retry in {int(delay)}s)")
+    sv = sense_fetch()
+    sense_observe(sv)
+    _apply_sense_solar_fallback(sv)
+    evaluate_alerts(None)
+    broadcast_status()
+
+
+def restart_pvs_collectors():
+    """Settings changed host/serial/mode: stop the stream client (the
+    collector thread restarts it with the new settings) and clear
+    failure cooldowns so the new configuration is tried promptly."""
+    global _ws_gen
+    _ws_gen += 1
+    if _ws_client is not None:
+        _ws_client.stop()
+    with lock:
+        state["consecutive_failures"] = 0
+        state["next_poll_after"] = 0
+        state["ws_next_retry"] = None
+
+
+def pvs_ws_collector():
+    global _ws_client
+    while True:
+        if pvs_connection_mode() != "websocket" or not configured():
+            with lock:
+                if state.get("ws_state") != "off":
+                    state["ws_state"] = "off"
+            time.sleep(2)
+            continue
+        gen, host, serial = _ws_gen, config["host"], config["serial"]
+        try:
+            port = int(config.get("pvs_ws_port") or 9002)
+        except (TypeError, ValueError):
+            port = 9002
+
+        def enable():
+            if gen != _ws_gen:
+                raise PVSWebSocketError("settings changed")
+            get_client().enable_telemetry_ws()
+
+        def on_state(s):
+            if gen == _ws_gen:
+                with lock:
+                    state["ws_state"] = s
+
+        client = PVSWebSocketClient(
+            host, port,
+            on_params=lambda params: (gen == _ws_gen
+                                      and apply_ws_params(params)),
+            on_failure=lambda e, d, nxt: _ws_on_failure(gen, e, d, nxt),
+            on_state=on_state, enable_callback=enable)
+        _ws_client = client
+        log_event("info", "PVS6 websocket mode: enabling telemetry stream")
+        try:
+            client.run()
+        finally:
+            if _ws_client is client:
+                _ws_client = None
+
+
+def pvs_ws_watchdog():
+    """Hourly device-list refresh plus alert/fallback upkeep while in
+    WebSocket mode. Touches the PVS6 only for the hourly device list;
+    everything else here is local or Sense-cloud."""
+    last_eval = 0.0
+    while True:
+        time.sleep(30)
+        if pvs_connection_mode() != "websocket" or not configured():
+            continue
+        try:
+            parsed, stale = get_client().fetch_devices_only()
+            with lock:
+                live = dict(state.get("live") or {})
+                live["panels"] = parsed["panels"]
+                live["supervisor"] = parsed["supervisor"]
+                live["meters"] = parsed["meters"]
+                live["devices_fetched_at"] = get_client().devices_at or None
+                live["devices_stale"] = stale
+                if state.get("live") is not None:
+                    state["live"] = live
+            broadcast_status()
+        except Exception as e:
+            log_event("error", f"PVS6 device list failed: {e}")
+        now = time.time()
+        if not state.get("connected") and state.get("consecutive_failures"):
+            # Keep Sense solar fallback fresh and let the
+            # gateway-offline alert fire on schedule even though no
+            # PVS6 messages are arriving to trigger evaluation.
+            sv = sense_fetch()
+            sense_observe(sv)
+            _apply_sense_solar_fallback(sv)
+            if now - last_eval >= 60:
+                last_eval = now
+                evaluate_alerts(None)
+                broadcast_status()
+        elif now - last_eval >= PVS_MIN_POLL_SECONDS:
+            last_eval = now
+            evaluate_alerts(state.get("live"))
 
 
 # ---------------- polling ----------------
@@ -1627,6 +2535,8 @@ def effective_poll_seconds():
 def poll_once(manual=False):
     if not configured():
         return False
+    if pvs_connection_mode() == "websocket":
+        return False  # livedata arrives by stream; never poll it
     if time.time() < state.get("next_poll_after", 0):
         # Cooling down (gentle cadence or failure backoff). Manual refresh
         # and Settings saves respect this too: the point is to leave the
@@ -1652,6 +2562,9 @@ def poll_once(manual=False):
             live["home_source"] = "sense"
         else:
             live["home_source"] = "pvs"
+            live["pvs_home_kw"] = live["home_kw"]
+            live["pvs_grid_kw"] = live["grid_kw"]
+        live["pvs_pv_kw"] = live["pv_kw"]
         with lock:
             state["live"] = live
             state["connected"] = True
@@ -1698,6 +2611,9 @@ def poll_once(manual=False):
 def poller():
     prune_history()
     while True:
+        if pvs_connection_mode() == "websocket":
+            time.sleep(10)
+            continue
         poll_once()
         # Sleep until the next allowed attempt. An open tab no longer
         # tightens the PVS6 cadence at all; Sense still streams live.
@@ -1708,6 +2624,14 @@ def poller():
 
 
 def test_connection():
+    if pvs_connection_mode() == "websocket":
+        live = state.get("live") or {}
+        return {"ok": bool(state.get("connected")), "latency_ms": 0,
+                "panels": len(live.get("panels") or []),
+                "pv_kw": live.get("pv_kw"),
+                "supervisor": live.get("supervisor") or {},
+                "error": "" if state.get("connected") else
+                (state.get("last_error") or "websocket not connected yet")}
     t0 = time.time()
     wait = state.get("next_poll_after", 0) - time.time()
     if wait > 0 and state.get("consecutive_failures"):
@@ -1740,7 +2664,937 @@ def health():
             "active_alerts": len(state["active_alerts"]),
             "consecutive_failures": state.get("consecutive_failures", 0),
             "next_poll_after": state.get("next_poll_after") or None,
-            "sense_ok": _sense["ok"], "version": "2.9.4"}
+            "sense_ok": _sense["ok"], "version": "2.9.22",
+            "pvs_connection_mode": pvs_connection_mode(),
+            "ws_state": state.get("ws_state", "off"),
+            "ws_last_message": state.get("ws_last_message"),
+            "ws_next_retry": state.get("ws_next_retry"),
+            "ws_messages": state.get("ws_messages", 0)}
+
+
+# ---------------- history backfill (v2.9.8; login fix v2.9.9; partial v2.9.10) ----------------
+# When the dashboard is off, the PVS6 local API cannot replay the missing
+# hours. Two clouds can, at hourly resolution:
+#  - SunStrong (unofficial app API): per-panel hourly production works on
+#    the free tier (~2 years); system production/consumption/grid hourly
+#    needs a premium subscription. We try the system endpoint first and
+#    fall back to summing panels automatically.
+#  - Sense (unofficial, via sense_energy >= 0.15): get_trend_data with
+#    Scale.HOUR fetches one past hour's usage/production/grid per call
+#    (get_stat keys usage/production/from_grid/to_grid, verified against
+#    the sense-energy 0.15 docs). Sense production is PROVISIONAL
+#    (v2.9.16): it fills missing pv hours labelled sense_cloud, those
+#    hours stay SunStrong-pending, and a later SunStrong value
+#    supersedes only sense_cloud pv — never live/PVS/SunStrong values.
+# Backfilled hours are written as hourly records labelled with their
+# source; live records are never overwritten or duplicated. Credentials
+# live only in config.json and are never logged or exported.
+# API behavior per sg1888/SunPower-Sunstrong-Data-Downloader (no license
+# file in that repo; this is an independent implementation of the same
+# documented endpoints, not copied code).
+
+BF_AUTH_URL = "https://edp-api.edp.sunstrongmonitoring.com/v1/auth/okta/signin"
+BF_GRAPHQL_URL = "https://edp-api-graphql.mysunstrong.com/graphql"
+BF_MIN_GAP_SECONDS = 7200        # only gaps longer than 2h are backfilled
+BF_CAP_DAYS = 31                 # most recent 31 days of gaps per run
+BF_PACE_SECONDS = 0.4            # gentle spacing between cloud requests
+BF_LOGIN_RETRY_SECONDS = 2       # pause before the one 5xx login retry
+
+_bf_state = {"running": False, "last_run": None, "added": 0,
+             "error": "", "detail": ""}
+_bf_lock = threading.Lock()
+_bf_transport = None             # tests inject a fake POST transport
+_bf_sense_client = None          # tests inject a fake Sense client
+
+
+class BackfillError(Exception):
+    pass
+
+
+def _bf_tz(name=""):
+    if name:
+        try:
+            from zoneinfo import ZoneInfo
+            return ZoneInfo(name)
+        except Exception:
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+def _bf_parse_ts(value, tz, seen_naive=None):
+    """Epoch seconds for an API timestamp: epoch s/ms, ISO with offset/Z,
+    or naive site-local. Naive repeats within one response (fall-back DST
+    hour) get fold=1 on the second occurrence via seen_naive."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v / 1000.0 if v > 1e11 else v
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                dt = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return None
+    if dt.tzinfo is None:
+        fold = 0
+        if seen_naive is not None:
+            if text in seen_naive:
+                fold = 1
+            seen_naive.add(text)
+        dt = dt.replace(tzinfo=tz, fold=fold)
+    return dt.timestamp()
+
+
+def bf_find_gaps(records, now=None, min_gap=BF_MIN_GAP_SECONDS,
+                 cap_days=BF_CAP_DAYS):
+    """Missing ranges (start_epoch, end_epoch) longer than min_gap,
+    including a trailing gap up to the last completed hour. Capped to
+    the most recent cap_days."""
+    now = now or time.time()
+    ts = sorted(r["ts"] for r in records if r.get("ts"))
+    if not ts:
+        return []
+    gaps = []
+    for a, b in zip(ts, ts[1:]):
+        if b - a > min_gap:
+            gaps.append((a, b))
+    last_complete_hour = int(now // 3600) * 3600
+    if last_complete_hour - ts[-1] > min_gap:
+        gaps.append((ts[-1], last_complete_hour))
+    floor = now - cap_days * 86400
+    return [(max(a, floor), b) for a, b in gaps if b > floor]
+
+
+def bf_missing_hours(records, gaps):
+    """Hour buckets (epoch starts) inside gaps with no record at all.
+    A bucket with any live record is left untouched."""
+    covered = {int(r["ts"] // 3600) * 3600 for r in records if r.get("ts")}
+    missing = []
+    for a, b in gaps:
+        h = int(a // 3600) * 3600
+        if h < a:
+            h += 3600
+        while h + 3600 <= b + 1:
+            if h not in covered:
+                missing.append(h)
+            h += 3600
+    return sorted(set(missing))
+
+
+def bf_incomplete_hours(records, now=None, cap_days=BF_CAP_DAYS):
+    """Backfilled hour buckets still missing a half: {hour: {"pv": bool,
+    "home": bool}} of what is NEEDED. A Sense-first record (pv null) or a
+    production-only record (home null) stays a target until the other
+    cloud fills it; buckets with any live record are never targets.
+    Provisional Sense production (pv_source sense_cloud) still counts
+    as pv-needed: SunStrong remains the authoritative source and will
+    supersede it. Capped to the most recent cap_days, completed hours
+    only."""
+    now = now or time.time()
+    floor = now - cap_days * 86400
+    live_hours = {int(r["ts"] // 3600) * 3600 for r in records
+                  if r.get("ts") and not r.get("backfill")}
+    have = {}
+    for r in records:
+        if not r.get("ts") or not r.get("backfill"):
+            continue
+        h = int(r["ts"] // 3600) * 3600
+        slot = have.setdefault(h, {"pv": False, "home": False})
+        if (r.get("pv_kwh") is not None or r.get("pv_kw") is not None) \
+                and r.get("pv_source") != "sense_cloud":
+            slot["pv"] = True
+        if r.get("home_kwh") is not None or r.get("home_kw") is not None:
+            slot["home"] = True
+    return {h: {"pv": not v["pv"], "home": not v["home"]}
+            for h, v in have.items()
+            if h >= floor and h + 3600 <= now + 1
+            and h not in live_hours and not (v["pv"] and v["home"])}
+
+
+def bf_target_hours(records, gaps, now=None):
+    """All hour buckets a run should try to fill: {hour: {"pv": need,
+    "home": need}}. Empty buckets inside >2h gaps need both halves;
+    incomplete backfilled buckets need only their missing half; an empty
+    bucket sandwiched between backfilled hours (both clouds failed that
+    one hour) is a target too, even though its timestamp gap is exactly
+    2h and bf_find_gaps would not flag it."""
+    now = now or time.time()
+    targets = {h: {"pv": True, "home": True}
+               for h in bf_missing_hours(records, gaps)}
+    for h, need in bf_incomplete_hours(records, now=now).items():
+        slot = targets.setdefault(h, {"pv": False, "home": False})
+        slot["pv"] = slot["pv"] or need["pv"]
+        slot["home"] = slot["home"] or need["home"]
+    floor = now - BF_CAP_DAYS * 86400
+    live_hours = {int(r["ts"] // 3600) * 3600 for r in records
+                  if r.get("ts") and not r.get("backfill")}
+    bf_hours = sorted({int(r["ts"] // 3600) * 3600 for r in records
+                       if r.get("ts") and r.get("backfill")})
+    for a, b in zip(bf_hours, bf_hours[1:]):
+        h = a + 3600
+        while h < b:
+            if h >= floor and h not in live_hours:
+                targets.setdefault(h, {"pv": True, "home": True})
+            h += 3600
+    return targets
+
+
+def _bf_short_error(err):
+    """Compact form of a backfill error for partial-status wording,
+    e.g. 'login failed (HTTP 500, OKTASIGNIN5001)'."""
+    text = str(err)
+    m_http = re.search(r"HTTP (\d+)", text)
+    m_code = re.search(r"code=([A-Za-z0-9_-]+)", text)
+    if m_http and "login" in text:
+        bits = [f"HTTP {m_http.group(1)}"]
+        if m_code:
+            bits.append(m_code.group(1))
+        return "login failed (" + ", ".join(bits) + ")"
+    return text[:160]
+
+
+_bf_session = None
+_bf_last_transport = ""
+
+
+def _bf_post(url, payload, headers=None):
+    """POST JSON, return (status, parsed_json).
+
+    Transport matches the reference downloader's behavior: a persistent
+    curl_cffi Session with Chrome impersonation (TLS fingerprint + the
+    matching genuine Chrome User-Agent/headers it sets itself; we add
+    only Accept + Content-Type, never a custom UA) when curl_cffi is
+    installed. v2.9.8 used one-shot curl_cffi posts, and plain urllib
+    when curl_cffi was missing; the auth host answered HTTP 500 live,
+    so both divergences from the reference are removed/flagged here:
+    session reuse for every backfill call, and the urllib fallback now
+    identifies itself in error messages so a failure is diagnosable.
+    Tests replace _bf_transport."""
+    global _bf_session, _bf_last_transport
+    if _bf_transport is not None:
+        _bf_last_transport = "stub"
+        return _bf_transport(url, payload, headers or {})
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+    hdrs.update(headers or {})
+    try:
+        from curl_cffi import requests as _cr
+    except ImportError:
+        _cr = None
+    if _cr is not None:
+        _bf_last_transport = "curl_cffi"
+        try:
+            if _bf_session is None:
+                _bf_session = _cr.Session(impersonate="chrome")
+                _bf_session.headers.update({"Accept": "application/json"})
+            r = _bf_session.post(url, json=payload, headers=hdrs, timeout=45)
+            try:
+                return r.status_code, r.json()
+            except Exception:
+                return r.status_code, {}
+        except Exception as e:
+            _bf_session = None
+            raise BackfillError(f"SunStrong request failed: {str(e)[:160]}")
+    _bf_last_transport = "urllib (curl_cffi not installed)"
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={**hdrs, "User-Agent":
+                                          "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+                                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                          "Chrome/126.0.0.0 Mobile Safari/537.36"})
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except Exception:
+            return e.code, {}
+    except Exception as e:
+        raise BackfillError(
+            f"SunStrong request failed ({str(e)[:120]}). If this keeps "
+            "happening, install the optional TLS helper in Terminal: "
+            "pip3 install --user curl_cffi")
+
+
+def _bf_error_detail(data):
+    """Short sanitized detail from an error body: only known error
+    code/message fields, truncated. Never echoes credentials/tokens."""
+    if not isinstance(data, dict):
+        return ""
+    parts = []
+    for k in ("error", "errorCode", "error_code", "code", "message",
+              "errorMessage", "error_description", "detail", "title"):
+        v = data.get(k)
+        if isinstance(v, (str, int)) and str(v).strip():
+            parts.append(f"{k}={str(v).strip()[:120]}")
+    return "; ".join(parts)[:200]
+
+
+def _bf_jwt_claims(token):
+    try:
+        seg = token.split(".")[1]
+        seg += "=" * (-len(seg) % 4)
+        return json.loads(base64.urlsafe_b64decode(seg))
+    except Exception:
+        return {}
+
+
+def bf_login(username, password):
+    global _bf_session
+    # A pasted username often carries stray whitespace; passwords are
+    # sent exactly as typed.
+    username = (username or "").strip()
+    status, data = _bf_post(BF_AUTH_URL,
+                            {"username": username, "password": password})
+    if status >= 500:
+        # One retry on a fresh session: a 5xx is a server/request-side
+        # rejection (or transient), not a credential verdict.
+        _bf_session = None
+        time.sleep(BF_LOGIN_RETRY_SECONDS)
+        status, data = _bf_post(BF_AUTH_URL,
+                                {"username": username, "password": password})
+    if status != 200 or not (data or {}).get("access_token"):
+        detail = _bf_error_detail(data)
+        suffix = (f" [{detail}]" if detail else "") + \
+            f" (transport: {_bf_last_transport or 'unknown'})"
+        if status in (400, 401, 403):
+            raise BackfillError(
+                f"SunStrong login rejected (HTTP {status}) — check the "
+                "username and password in Settings → History backfill card."
+                + suffix)
+        raise BackfillError(
+            f"SunStrong login failed (HTTP {status}) — this is a "
+            "server-side rejection, not necessarily your password. "
+            "Try again in a few minutes; if it persists, the detail "
+            "below identifies it." + suffix)
+    token = data["access_token"]
+    claims = _bf_jwt_claims(token)
+    party = claims.get("partyId") or claims.get("party_id")
+    if not party:
+        raise BackfillError("SunStrong login worked but the token carried "
+                            "no account id; cannot list sites.")
+    return token, party
+
+
+def _bf_gql(token, query, variables, operation):
+    status, data = _bf_post(
+        BF_GRAPHQL_URL,
+        {"query": query, "variables": variables, "operationName": operation},
+        {"Authorization": f"Bearer {token}"})
+    if status in (401, 403):
+        raise BackfillError(f"SunStrong data request rejected (HTTP {status}).")
+    if (data or {}).get("errors"):
+        raise BackfillError("SunStrong data error: "
+                            + json.dumps(data["errors"])[:200])
+    return (data or {}).get("data") or {}
+
+
+_BF_Q_SITES = ("query FetchUserSites($partyId: String!) { party(partyId: $partyId) "
+               "{ sites { siteKey timezone } } }")
+_BF_Q_POWER = ("query FetchPowerData($interval: String!, $end: String!, "
+               "$start: String!, $siteKey: String!) { power(interval: $interval, "
+               "end: $end, start: $start, siteKey: $siteKey) { powerDataSeries "
+               "{ powerProduction: production powerConsumption: consumption "
+               "powerGrid: grid } } }")
+_BF_Q_PANELS = ("query Panels($date: String!, $siteKey: String!) { "
+                "panels(date: $date, siteKey: $siteKey) { "
+                "siteHourlyPowerProduction { timestamp value } "
+                "panels { serialNumber hourlyData { timestamp power energy } } } }")
+
+
+def bf_sites(token, party_id):
+    data = _bf_gql(token, _BF_Q_SITES, {"partyId": party_id}, "FetchUserSites")
+    return ((data.get("party") or {}).get("sites")) or []
+
+
+def bf_fetch_premium(token, site_key, tz, start_epoch, end_epoch):
+    """System hourly production/consumption (premium). Returns
+    {hour_epoch: {pv_kwh, home_kwh}} or {} on the free tier, where the
+    endpoint answers with empty/zero series. Hourly kW values equal the
+    hour's kWh. Chunked at 3 days, the API's comfortable window."""
+    out = {}
+    cursor = datetime.fromtimestamp(start_epoch, tz).replace(
+        minute=0, second=0, microsecond=0)
+    end_dt = datetime.fromtimestamp(end_epoch, tz)
+    while cursor < end_dt:
+        chunk_end = min(cursor + timedelta(days=3), end_dt)
+        data = _bf_gql(token, _BF_Q_POWER,
+                       {"siteKey": site_key, "interval": "hour",
+                        "start": cursor.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "end": chunk_end.strftime("%Y-%m-%dT%H:%M:%S")},
+                       "FetchPowerData")
+        series = ((data.get("power") or {}).get("powerDataSeries")) or {}
+        seen = set()
+        for field, key in (("pv_kwh", "powerProduction"),
+                           ("home_kwh", "powerConsumption")):
+            for pt in series.get(key) or []:
+                if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                    continue
+                epoch = _bf_parse_ts(pt[0], tz, seen)
+                if epoch is None or pt[1] is None:
+                    continue
+                hour = int(epoch // 3600) * 3600
+                out.setdefault(hour, {})[field] = float(pt[1])
+        cursor = chunk_end
+        time.sleep(BF_PACE_SECONDS)
+    if not any((v.get("pv_kwh") or 0) > 0 for v in out.values()):
+        return {}          # free tier: empty/zero system series
+    return out
+
+
+def bf_fetch_panels_day(token, site_key, tz, date_str):
+    """One site-local day of free-tier production: {hour_epoch: pv_kwh}.
+    Prefers the bundled site hourly series; otherwise sums per-panel
+    hourly energy (falling back to average power W -> kWh)."""
+    data = _bf_gql(token, _BF_Q_PANELS,
+                   {"siteKey": site_key, "date": date_str}, "Panels")
+    obj = data.get("panels") or {}
+    out, seen = {}, set()
+    for pt in obj.get("siteHourlyPowerProduction") or []:
+        epoch = _bf_parse_ts(pt.get("timestamp"), tz, seen)
+        if epoch is None or pt.get("value") is None:
+            continue
+        out[int(epoch // 3600) * 3600] = float(pt["value"])
+    if out:
+        return out
+    for panel in obj.get("panels") or []:
+        seen_panel = set()
+        for h in panel.get("hourlyData") or []:
+            epoch = _bf_parse_ts(h.get("timestamp"), tz, seen_panel)
+            if epoch is None:
+                continue
+            if h.get("energy") is not None:
+                kwh = float(h["energy"])
+            elif h.get("power") is not None:
+                kwh = float(h["power"]) / 1000.0
+            else:
+                continue
+            hour = int(epoch // 3600) * 3600
+            out[hour] = out.get(hour, 0.0) + kwh
+    return out
+
+
+def bf_sense_hourly(hours):
+    """Hourly Sense usage+production for past hours via sense_energy
+    Scale.HOUR (one call per hour fetches usage, production and grid
+    together; usage/production exact, grid split approximate).
+    Returns ({hour: {home_kwh, pv_kwh, import_kwh, export_kwh}}, note);
+    a field Sense has no value for stays absent."""
+    client = _bf_sense_client or _sense_client
+    if client is None:
+        try:
+            from sense_energy import Senseable
+        except ImportError:
+            return {}, "Sense library not installed; Sense backfill skipped."
+        client = Senseable()
+        try:
+            client.authenticate(config["sense"]["email"],
+                                config["sense"]["password"])
+        except Exception as e:
+            return {}, f"Sense sign-in for backfill failed: {str(e)[:140]}"
+    try:
+        from sense_energy import Scale
+        hour_scale = Scale.HOUR
+    except Exception:
+        return {}, ("Installed sense_energy is too old for hourly history "
+                    "(needs Scale.HOUR, 0.15+): pip3 install --user -U sense_energy")
+    from datetime import timezone as _tz
+    out = {}
+    for hour in hours:
+        try:
+            client.get_trend_data(hour_scale,
+                                  datetime.fromtimestamp(hour, _tz.utc))
+            start = client.trend_start(hour_scale)
+            if start is not None:
+                start_epoch = start.timestamp() if hasattr(start, "timestamp") else None
+                if start_epoch is not None and abs(start_epoch - hour) > 60:
+                    continue      # API returned a different hour; skip
+            def stat(*keys):
+                for k in keys:
+                    try:
+                        v = client.get_stat(hour_scale, k)
+                    except Exception:
+                        v = None
+                    if v is not None:
+                        return float(v)
+                return None
+            home = stat("usage", "consumption")
+            pv = stat("production")
+            if home is None and pv is None:
+                continue
+            row = {}
+            if home is not None:
+                row["home_kwh"] = home
+            if pv is not None:
+                row["pv_kwh"] = pv
+            imp, exp = stat("from_grid"), stat("to_grid")
+            if imp is not None:
+                row["import_kwh"] = imp
+            if exp is not None:
+                row["export_kwh"] = exp
+            out[hour] = row
+        except Exception:
+            continue
+        time.sleep(BF_PACE_SECONDS)
+    return out, ""
+
+
+def bf_build_records(missing, premium, panel_prod, sense):
+    """Merge sources into hourly history records. Premium system data
+    wins; otherwise SunStrong panel production, then provisional Sense
+    production, + Sense consumption.
+    Grid import/export are hourly-net approximations (labelled in the
+    record) unless Sense supplied its own split. Nothing is fabricated:
+    a field with no source stays null."""
+    records = []
+    for hour in missing:
+        prem = premium.get(hour) or {}
+        srow = sense.get(hour) or {}
+        pv = prem.get("pv_kwh", panel_prod.get(hour, srow.get("pv_kwh")))
+        home = prem.get("home_kwh", srow.get("home_kwh"))
+        if pv is None and home is None:
+            continue
+        imp = exp = None
+        if "home_kwh" not in prem and ("import_kwh" in srow or "export_kwh" in srow):
+            imp, exp = srow.get("import_kwh"), srow.get("export_kwh")
+        elif pv is not None and home is not None:
+            imp, exp = max(home - pv, 0.0), max(pv - home, 0.0)
+        records.append({
+            "ts": hour,
+            "pv_kw": round(pv, 4) if pv is not None else None,
+            "home_kw": round(home, 4) if home is not None else None,
+            "grid_kw": (round(pv - home, 4)
+                        if pv is not None and home is not None else None),
+            "pv_kwh": round(pv, 4) if pv is not None else None,
+            "home_kwh": round(home, 4) if home is not None else None,
+            "import_kwh": round(imp, 4) if imp is not None else None,
+            "export_kwh": round(exp, 4) if exp is not None else None,
+            "pv_lifetime_kwh": None, "home_lifetime_kwh": None,
+            "net_lifetime_kwh": None,
+            "pv_source": ("sunstrong_premium" if "pv_kwh" in prem
+                          else "sunstrong_cloud" if hour in panel_prod
+                          else "sense_cloud" if pv is not None else None),
+            "home_source": ("sunstrong_premium" if "home_kwh" in prem
+                            else "sense_cloud" if home is not None else None),
+            "backfill": True, "resolution": "hour",
+        })
+    return records
+
+
+def bf_candidates(hours, premium, panel_prod, sense):
+    """Per-hour values offered by the clouds this run:
+    {hour: {pv, home, imp, exp, pv_source, home_source}} (kWh floats or
+    None). Same source precedence as bf_build_records."""
+    out = {}
+    for hour in hours:
+        prem = premium.get(hour) or {}
+        srow = sense.get(hour) or {}
+        pv = prem.get("pv_kwh", panel_prod.get(hour, srow.get("pv_kwh")))
+        home = prem.get("home_kwh", srow.get("home_kwh"))
+        if pv is None and home is None:
+            continue
+        imp = exp = None
+        if "home_kwh" not in prem and ("import_kwh" in srow or "export_kwh" in srow):
+            imp, exp = srow.get("import_kwh"), srow.get("export_kwh")
+        elif pv is not None and home is not None:
+            imp, exp = max(home - pv, 0.0), max(pv - home, 0.0)
+        out[hour] = {
+            "pv": pv, "home": home, "imp": imp, "exp": exp,
+            "pv_source": ("sunstrong_premium" if "pv_kwh" in prem
+                          else "sunstrong_cloud" if hour in panel_prod
+                          else "sense_cloud" if pv is not None else None),
+            "home_source": ("sunstrong_premium" if "home_kwh" in prem
+                            else "sense_cloud" if home is not None else None),
+        }
+    return out
+
+
+def _bf_apply_candidates(candidates):
+    """Write candidate values into history, merging into existing
+    backfilled records instead of skipping occupied buckets: only null
+    fields are filled, non-null live/cloud values are never overwritten,
+    and buckets holding live records are left untouched. New hours are
+    appended; a merge rewrites the file atomically (temp + os.replace)
+    under the history lock so collector appends cannot be lost.
+    Provisional Sense pv (pv_source sense_cloud) is the one exception
+    to never-overwrite: a SunStrong candidate supersedes it (counted as
+    pv_superseded). Live/PVS/SunStrong pv is never overwritten.
+    Returns counts {added, merged, pv_filled, pv_sense_filled,
+    pv_sunstrong_filled, pv_superseded, home_filled}."""
+    counts = {"added": 0, "merged": 0, "pv_filled": 0, "pv_sense_filled": 0,
+              "pv_sunstrong_filled": 0, "pv_superseded": 0, "home_filled": 0}
+    if not candidates:
+        return counts
+    with _history_lock:
+        records = read_history()
+        live_hours = {int(r["ts"] // 3600) * 3600 for r in records
+                      if r.get("ts") and not r.get("backfill")}
+        bf_by_hour = {}
+        for r in records:
+            if r.get("ts") and r.get("backfill"):
+                bf_by_hour.setdefault(int(r["ts"] // 3600) * 3600,
+                                      []).append(r)
+        added, drop_ids, rewrite = [], set(), False
+        for hour in sorted(candidates):
+            if hour in live_hours:
+                continue
+            c = candidates[hour]
+            existing = bf_by_hour.get(hour)
+            if not existing:
+                rec = {
+                    "ts": hour,
+                    "pv_kw": round(c["pv"], 4) if c["pv"] is not None else None,
+                    "home_kw": round(c["home"], 4) if c["home"] is not None else None,
+                    "grid_kw": (round(c["pv"] - c["home"], 4)
+                                if c["pv"] is not None and c["home"] is not None
+                                else None),
+                    "pv_kwh": round(c["pv"], 4) if c["pv"] is not None else None,
+                    "home_kwh": round(c["home"], 4) if c["home"] is not None else None,
+                    "import_kwh": round(c["imp"], 4) if c["imp"] is not None else None,
+                    "export_kwh": round(c["exp"], 4) if c["exp"] is not None else None,
+                    "pv_lifetime_kwh": None, "home_lifetime_kwh": None,
+                    "net_lifetime_kwh": None,
+                    "pv_source": c["pv_source"] or "sense_cloud",
+                    "home_source": c["home_source"],
+                    "backfill": True, "resolution": "hour",
+                }
+                added.append(rec)
+                counts["added"] += 1
+                if c["pv"] is not None:
+                    counts["pv_filled"] += 1
+                    counts["pv_sense_filled" if c["pv_source"] == "sense_cloud"
+                           else "pv_sunstrong_filled"] += 1
+                counts["home_filled"] += 1 if c["home"] is not None else 0
+                continue
+            rec = existing[0]
+            changed = False
+            # Fold any duplicate backfill records for this hour into the
+            # first (null fields only), then drop the duplicates.
+            for dup in existing[1:]:
+                for k, v in dup.items():
+                    if rec.get(k) is None and v is not None:
+                        rec[k] = v
+                        changed = True
+                drop_ids.add(id(dup))
+                rewrite = True
+            pv_absent = rec.get("pv_kwh") is None and rec.get("pv_kw") is None
+            supersede = (not pv_absent
+                         and rec.get("pv_source") == "sense_cloud"
+                         and c["pv"] is not None
+                         and c["pv_source"] in ("sunstrong_cloud",
+                                                "sunstrong_premium"))
+            if (pv_absent or supersede) and c["pv"] is not None:
+                rec["pv_kw"] = rec["pv_kwh"] = round(c["pv"], 4)
+                rec["pv_source"] = c["pv_source"]
+                counts["pv_filled"] += 1
+                counts["pv_sense_filled" if c["pv_source"] == "sense_cloud"
+                       else "pv_sunstrong_filled"] += 1
+                if supersede:
+                    counts["pv_superseded"] += 1
+                    # Grid values derived from the provisional pv are
+                    # stale; recompute below from authoritative pv.
+                    rec["grid_kw"] = None
+                    if c["pv_source"] == "sunstrong_premium":
+                        if c["imp"] is not None:
+                            rec["import_kwh"] = round(c["imp"], 4)
+                        if c["exp"] is not None:
+                            rec["export_kwh"] = round(c["exp"], 4)
+                changed = True
+            if rec.get("home_kwh") is None and rec.get("home_kw") is None \
+                    and c["home"] is not None:
+                rec["home_kw"] = rec["home_kwh"] = round(c["home"], 4)
+                rec["home_source"] = c["home_source"]
+                counts["home_filled"] += 1
+                changed = True
+            pv = rec.get("pv_kwh") if rec.get("pv_kwh") is not None \
+                else rec.get("pv_kw")
+            home = rec.get("home_kwh") if rec.get("home_kwh") is not None \
+                else rec.get("home_kw")
+            if rec.get("import_kwh") is None and c["imp"] is not None:
+                rec["import_kwh"] = round(c["imp"], 4)
+                changed = True
+            if rec.get("export_kwh") is None and c["exp"] is not None:
+                rec["export_kwh"] = round(c["exp"], 4)
+                changed = True
+            if pv is not None and home is not None:
+                if rec.get("import_kwh") is None:
+                    rec["import_kwh"] = round(max(home - pv, 0.0), 4)
+                    changed = True
+                if rec.get("export_kwh") is None:
+                    rec["export_kwh"] = round(max(pv - home, 0.0), 4)
+                    changed = True
+                if rec.get("grid_kw") is None:
+                    rec["grid_kw"] = round(pv - home, 4)
+                    changed = True
+            if changed:
+                counts["merged"] += 1
+                rewrite = True
+        if rewrite:
+            keep = [r for r in records if id(r) not in drop_ids] + added
+            keep.sort(key=lambda r: r.get("ts", 0))
+            tmp = f"{HISTORY_PATH}.tmp-{os.getpid()}"
+            try:
+                with open(tmp, "w") as f:
+                    for r in keep:
+                        f.write(json.dumps(r) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, HISTORY_PATH)
+            except Exception:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+        elif added:
+            with open(HISTORY_PATH, "a") as f:
+                for r in added:
+                    f.write(json.dumps(r) + "\n")
+    return counts
+
+
+def bf_fetch_sunstrong(cfg, hours, need_pv_hours):
+    """SunStrong half of a run: (premium, panel_prod, notes).
+    Raises BackfillError when production could not be fetched at all;
+    per-day panel failures with some data returned ride along as notes."""
+    token, party = bf_login(cfg["sunstrong_username"],
+                            cfg["sunstrong_password"])
+    sites = bf_sites(token, party)
+    if not sites:
+        raise BackfillError("No sites on this SunStrong account.")
+    site = next((s for s in sites
+                 if s.get("siteKey") == cfg.get("site_key")), sites[0])
+    tz = _bf_tz(cfg.get("timezone") or site.get("timezone") or "")
+    notes, premium = [], {}
+    try:
+        premium = bf_fetch_premium(token, site["siteKey"], tz,
+                                   hours[0], hours[-1] + 3600)
+    except BackfillError as e:
+        notes.append(str(e))
+    panel_prod = {}
+    if not premium and need_pv_hours:
+        dates = sorted({datetime.fromtimestamp(h, tz).strftime("%Y-%m-%d")
+                        for h in need_pv_hours})
+        errors = []
+        for d in dates:
+            try:
+                panel_prod.update(bf_fetch_panels_day(
+                    token, site["siteKey"], tz, d))
+            except BackfillError as e:
+                errors.append(f"{d}: {e}")
+            time.sleep(BF_PACE_SECONDS)
+        if errors and not panel_prod:
+            raise BackfillError("; ".join(notes + errors)[:300])
+        notes.extend(errors)
+    return premium, panel_prod, notes
+
+
+def bf_status():
+    cfg = config.get("backfill") or {}
+    try:
+        import curl_cffi  # noqa: F401
+        curl_ok = True
+    except Exception:
+        curl_ok = False
+    return {**_bf_state,
+            "enabled": bool(cfg.get("enabled")),
+            "configured": bool(cfg.get("sunstrong_username")
+                               and cfg.get("sunstrong_password")),
+            "curl_cffi": curl_ok}
+
+
+def bf_run(manual=False):
+    """One backfill pass. Background thread only; never blocks collectors.
+
+    Partial by design (v2.9.10): the SunStrong and Sense halves are
+    independent — either failing (e.g. SunStrong auth HTTP 500
+    OKTASIGNIN5001, live 2026-12-30) records its error and the other
+    half still backfills, merging into any existing hourly records.
+    Sense also fills production provisionally (v2.9.16); those hours
+    stay SunStrong-pending until SunStrong supersedes them, but are
+    not re-fetched from Sense. Incomplete hours stay targets, so the
+    next run retries only what is missing. Alert log only when both
+    halves fail; a partial run is info + status."""
+    if not _bf_lock.acquire(blocking=False):
+        return {"ok": False, "error": "backfill already running"}
+    _bf_state.update({"running": True, "error": "", "detail": ""})
+    try:
+        cfg = config.get("backfill") or {}
+        if not cfg.get("enabled") and not manual:
+            return {"ok": False, "error": "backfill disabled"}
+        sun_cfg = bool(cfg.get("sunstrong_username")
+                       and cfg.get("sunstrong_password"))
+        scfg = config.get("sense") or {}
+        sense_cfg = bool(scfg.get("enabled") and scfg.get("email")
+                         and scfg.get("password"))
+        if not sun_cfg and not sense_cfg:
+            raise BackfillError(
+                "Enter your SunStrong username and password in Settings "
+                "→ History backfill, or configure Sense, first.")
+        records = read_history()
+        gaps = bf_find_gaps(records)
+        targets = bf_target_hours(records, gaps)
+        if not targets:
+            _bf_state.update({"last_run": time.time(), "added": 0,
+                              "detail": "No missing or incomplete hours "
+                                        "found."})
+            return {"ok": True, "added": 0}
+        hours = sorted(targets)
+        need_pv = [h for h in hours if targets[h]["pv"]]
+        need_home = [h for h in hours if targets[h]["home"]]
+        # Sense production is fetched only where pv is absent entirely;
+        # hours already holding provisional Sense pv are SunStrong-
+        # pending but must not be re-fetched from Sense.
+        pv_present = {int(r["ts"] // 3600) * 3600 for r in records
+                      if r.get("ts") and r.get("backfill")
+                      and (r.get("pv_kwh") is not None
+                           or r.get("pv_kw") is not None)}
+        need_pv_sense = [h for h in need_pv if h not in pv_present]
+        provisional_existing = len(need_pv) - len(need_pv_sense)
+        sense_hours = sorted(set(need_home) | set(need_pv_sense))
+
+        premium, panel_prod, sense = {}, {}, {}
+        sun_error = sense_error = ""
+        notes = []
+        sun_attempted = sun_cfg and bool(hours)
+        if sun_attempted:
+            try:
+                premium, panel_prod, sun_notes = bf_fetch_sunstrong(
+                    cfg, hours, need_pv)
+                notes.extend(sun_notes)
+                if not premium and not panel_prod and need_pv:
+                    sun_error = ("SunStrong returned no production data "
+                                 "for the missing hours.")
+            except Exception as e:
+                sun_error = str(e)
+        sun_pv_hours = {h for h in hours
+                        if h in panel_prod
+                        or (premium.get(h) or {}).get("pv_kwh") is not None}
+        sense_hours = [h for h in sense_hours
+                       if h in need_home or h not in sun_pv_hours]
+        sense_attempted = sense_cfg and bool(sense_hours)
+        if sense_attempted:
+            try:
+                sense, note = bf_sense_hourly(sense_hours)
+                if note:
+                    sense_error = note
+                elif not sense:
+                    sense_error = ("Sense returned no hourly data for "
+                                   "the missing hours.")
+            except Exception as e:
+                sense_error = f"Sense hourly fetch failed: {str(e)[:160]}"
+
+        counts = _bf_apply_candidates(
+            bf_candidates(hours, premium, panel_prod, sense))
+
+        parts, pending = [], []
+        sense_bits = []
+        if counts["home_filled"] and sense:
+            sense_bits.append(f"{counts['home_filled']} consumption")
+        if counts["pv_sense_filled"]:
+            sense_bits.append(f"{counts['pv_sense_filled']} production "
+                              f"(provisional)")
+        if sense_bits:
+            parts.append("Sense backfilled " + " + ".join(sense_bits)
+                         + " hours")
+        elif counts["home_filled"]:
+            parts.append(f"SunStrong premium consumption backfilled "
+                         f"{counts['home_filled']} hours")
+        elif not need_home and need_pv:
+            parts.append("Sense consumption already present")
+        if counts["pv_sunstrong_filled"]:
+            sup = (f" ({counts['pv_superseded']} provisional Sense "
+                   f"values superseded)" if counts["pv_superseded"] else "")
+            parts.append(f"SunStrong production backfilled "
+                         f"{counts['pv_sunstrong_filled']} hours{sup}")
+        elif not need_pv and need_home:
+            parts.append("SunStrong production already present")
+        sun_pending = counts["pv_sunstrong_filled"] < len(need_pv)
+        provisional = counts["pv_sense_filled"] + provisional_existing
+        if sun_error and sun_pending:
+            pending.append("SunStrong production pending — "
+                           + _bf_short_error(sun_error)
+                           + (" (Sense production values provisional)"
+                              if provisional else "")
+                           + "; will retry on next run")
+        elif not sun_cfg and sun_pending:
+            pending.append("SunStrong production not configured — enter "
+                           "your SunStrong login in Settings → History backfill card"
+                           + (" (Sense production values provisional)"
+                              if provisional else ""))
+        remain_home = len(need_home) - counts["home_filled"]
+        remain_pv_sense = len(need_pv_sense) - counts["pv_filled"]
+        if sense_error and (remain_home > 0 or remain_pv_sense > 0):
+            what = ("consumption + production"
+                    if remain_home > 0 and remain_pv_sense > 0
+                    else "production" if remain_pv_sense > 0
+                    else "consumption")
+            pending.append(f"Sense {what} pending — "
+                           + _bf_short_error(sense_error)
+                           + "; will retry on next run")
+        elif not sense_cfg and (remain_home > 0 or remain_pv_sense > 0):
+            pending.append("Sense consumption/production not configured"
+                           if remain_home > 0 and remain_pv_sense > 0
+                           else "Sense consumption not configured"
+                           if remain_home > 0 else
+                           "Sense production not configured")
+        detail = "; ".join(parts + pending) + "."
+        if notes:
+            detail += " Notes: " + " ".join(notes)[:300]
+        touched = counts["added"] + counts["merged"]
+        half_ok = bool(parts) or (sun_attempted and not sun_error) \
+            or (sense_attempted and not sense_error)
+        if not half_ok:
+            # Nothing could be fetched: status error with the full
+            # error wording (partial runs use the compact form); alert
+            # only when both halves were attempted and both failed.
+            full = "; ".join([e for e in (sun_error, sense_error) if e]
+                             + [p for p in pending
+                                if "not configured" in p]) + "."
+            _bf_state.update({"last_run": time.time(), "added": 0,
+                              "error": full[:400]})
+            level = "alert" if (sun_error and sense_error) else "info"
+            log_event(level, "history backfill failed: " + full[:300])
+            return {"ok": False, "error": full[:400]}
+        _bf_state.update({"last_run": time.time(), "added": touched,
+                          "detail": detail})
+        log_event("info", "history backfill: " + detail)
+        return {"ok": True, "added": touched, "detail": detail}
+    except BackfillError as e:
+        _bf_state.update({"last_run": time.time(), "added": 0,
+                          "error": str(e)[:300]})
+        log_event("alert", f"history backfill failed: {str(e)[:200]}")
+        return {"ok": False, "error": str(e)[:300]}
+    except Exception as e:
+        _bf_state.update({"last_run": time.time(), "added": 0,
+                          "error": f"unexpected: {str(e)[:200]}"})
+        log_event("alert", f"history backfill failed: {str(e)[:200]}")
+        return {"ok": False, "error": str(e)[:300]}
+    finally:
+        _bf_state["running"] = False
+        _bf_lock.release()
+
+
+def bf_start(manual=False):
+    if _bf_state["running"]:
+        return {"ok": False, "error": "backfill already running"}
+    threading.Thread(target=bf_run, kwargs={"manual": manual},
+                     daemon=True).start()
+    return {"ok": True, "started": True}
+
+
+def bf_startup():
+    time.sleep(20)      # let collectors settle; gaps are computed fresh
+    if (config.get("backfill") or {}).get("enabled"):
+        bf_run(manual=False)
 
 
 # ---------------- HTTP ----------------
@@ -1752,6 +3606,8 @@ def public_config():
         c["email"]["password_set"] = bool(c["email"].pop("password", ""))
     if c.get("sense"):
         c["sense"]["password_set"] = bool(c["sense"].pop("password", ""))
+    if c.get("backfill"):
+        c["backfill"]["password_set"] = bool(c["backfill"].pop("sunstrong_password", ""))
     return c
 
 
@@ -1872,8 +3728,8 @@ class Handler(BaseHTTPRequestHandler):
             recs = read_history()
             pts = [r for r in recs if s.timestamp() <= r["ts"] <= e.timestamp()]
             step = max(1, len(pts) // 600)
-            series = [{"ts": r["ts"], "pv_kw": r["pv_kw"], "home_kw": r["home_kw"],
-                       "grid_kw": r["grid_kw"]} for r in pts[::step]]
+            series = [{"ts": r["ts"], "pv_kw": r.get("pv_kw"), "home_kw": r.get("home_kw"),
+                       "grid_kw": r.get("grid_kw")} for r in pts[::step]]
             return self._json({"period": period, "summary": summarize(recs, s, e),
                                "series": series, "daily": daily_totals(recs, s, e)})
         if path == "/api/devices":
@@ -1891,6 +3747,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(forecast_vs_actual())
         if path == "/api/sense-audit":
             return self._json(sense_audit())
+        if path == "/api/backfill/status":
+            return self._json(bf_status())
         if path == "/api/config":
             return self._json(public_config())
         if path == "/api/config/export":
@@ -1926,9 +3784,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/config":
             global _client
             old_host, old_serial = config.get("host"), config.get("serial")
+            old_mode = pvs_connection_mode()
             keep_serial = config.get("serial")
             keep_pw = config["email"].get("password")
             keep_sense_pw = (config.get("sense") or {}).get("password")
+            keep_bf_pw = (config.get("backfill") or {}).get("sunstrong_password")
             deep_merge(config, data)
             if not data.get("serial"):
                 config["serial"] = keep_serial
@@ -1936,11 +3796,14 @@ class Handler(BaseHTTPRequestHandler):
                 config["email"]["password"] = keep_pw
             if not (data.get("sense") or {}).get("password"):
                 config["sense"]["password"] = keep_sense_pw
+            if not (data.get("backfill") or {}).get("sunstrong_password"):
+                config.setdefault("backfill", {})["sunstrong_password"] = keep_bf_pw
             save_config_file()
-            if config.get("host") != old_host or config.get("serial") != old_serial:
+            if (config.get("host") != old_host
+                    or config.get("serial") != old_serial
+                    or pvs_connection_mode() != old_mode):
                 _client = None
-                state["consecutive_failures"] = 0
-                state["next_poll_after"] = 0
+                restart_pvs_collectors()
             log_event("info", "settings saved")
             ok = poll_once(manual=True)
             return self._json({"ok": True, "connected": state["connected"],
@@ -1949,12 +3812,18 @@ class Handler(BaseHTTPRequestHandler):
                                "last_error": state["last_error"]})
         if self.path == "/api/config/import":
             keep_serial = config.get("serial")
+            keep_bf_pw = (config.get("backfill") or {}).get("sunstrong_password")
             deep_merge(config, data)
             if not data.get("serial"):
                 config["serial"] = keep_serial
+            if not (data.get("backfill") or {}).get("sunstrong_password"):
+                config.setdefault("backfill", {})["sunstrong_password"] = keep_bf_pw
             save_config_file()
+            restart_pvs_collectors()
             log_event("info", "configuration imported")
             return self._json({"ok": True})
+        if self.path == "/api/backfill/run":
+            return self._json(bf_start(manual=True))
         if self.path == "/api/refresh":
             ok = poll_once(manual=True)
             return self._json({"ok": ok, "connected": state["connected"],
@@ -2069,9 +3938,12 @@ class Server(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     load_config()
-    log_event("info", f"Energy Dashboard v2.9.4 (gentle PVS6 polling + Sense solar fallback when gateway is down) starting on port {PORT}")
+    log_event("info", f"Energy Dashboard v2.9.22 candidate (gentle PVS6 polling or WebSocket stream, Sense solar fallback, PVS6 + Sense instrument table, slim capacity bar, SunStrong/Sense history backfill, settings status cards, polished, forecast disk cache + Open-Meteo fallback, header status icons, documentation/help update) starting on port {PORT}")
     threading.Thread(target=poller, daemon=True).start()
+    threading.Thread(target=pvs_ws_collector, daemon=True).start()
+    threading.Thread(target=pvs_ws_watchdog, daemon=True).start()
     threading.Thread(target=sense_streamer, daemon=True).start()
+    threading.Thread(target=bf_startup, daemon=True).start()
     print(f"Energy Dashboard running at http://127.0.0.1:{PORT}")
     try:
         _s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

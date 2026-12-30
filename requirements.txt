@@ -1,6 +1,11 @@
 # The dashboard server itself is Python 3 standard library only.
-# The packages below are optional and only needed for the Sense monitor
-# integration (live stream mode uses the websocket + msgpack packages).
+# The packages below are optional:
+# - sense_energy / websocket-client / msgpack: Sense monitor integration
+#   (live stream mode uses the websocket + msgpack packages; hourly
+#   history backfill needs a recent sense_energy)
+# - curl_cffi: SunStrong cloud history backfill (its GraphQL host
+#   rejects Python's default TLS fingerprint)
 sense_energy
 websocket-client
 msgpack
+curl_cffi
