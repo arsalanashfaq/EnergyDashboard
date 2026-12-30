@@ -5,7 +5,7 @@ Sense home energy monitor. It runs entirely on your own machine (Python 3
 standard library only for the server itself), talks to the PVS6 over your
 LAN, optionally merges live Sense data, and stores all history locally.
 
-![version](https://img.shields.io/badge/version-2.9.22-blue)
+![version](https://img.shields.io/badge/version-2.9.25-blue)
 
 ![Energy Dashboard overview — live solar, home and grid instrument table with capacity bar](screenshot.png)
 
@@ -36,9 +36,16 @@ LAN, optionally merges live Sense data, and stores all history locally.
     no repeated logins, so a fragile gateway web server is touched as
     little as possible
   - **WebSocket stream** — the PVS6's 1-second telemetry push stream
-    (firmware with telemetry support), with a 30-second ping heartbeat,
-    stale detection, and the same gentle reconnect backoff; no livedata
-    polling while the stream is healthy, device list still hourly
+    (firmware with telemetry support), with a 30-second ping heartbeat
+    and stale detection; no livedata polling while the stream is
+    healthy, device list still hourly. If the stream goes stale after
+    being healthy, the dashboard reconnects after 60 seconds (bounded
+    fast reconnect: at most 12 per hour, then a 15-minute retry; if
+    connecting itself fails it backs off 15/30/60 minutes instead)
+  - **Night rest (sunset to sunrise)** — optional, on by default: if
+    you're facing gateway issues, this setting prevents polling during
+    night time (sunset to sunrise, based on your ZIP code). It
+    doesn't impact Sense, which keeps home and grid live overnight
   - Either way, if the gateway is down and Sense is configured, live
     solar falls back to Sense (source-labelled); panel data stays
     last-known
@@ -106,8 +113,9 @@ The Gateway and Sense icons in the header show connection status and
 jump straight to their card.
 
 - **PVS6 gateway** — gateway IP and serial, connection mode (below),
-  system size / panel rating / expected panels (these drive the
-  capacity bar, panel percentages, and forecast).
+  night rest toggle (below), system size / panel rating / expected
+  panels (these drive the capacity bar, panel percentages, and
+  forecast).
 - **Sense home monitor** — Sense login, which meter measures home
   usage (Sense, with automatic PVS6 fallback, or Gateway), and Sense
   update frequency. This is separate from the gateway connection mode.
@@ -127,8 +135,31 @@ jump straight to their card.
   Choose this if the gateway has been going offline.
 - **Live stream (WebSocket)** — the gateway pushes values about every
   second; no live-data polling. On some gateways the stream goes
-  stale after several minutes: the dashboard detects it, shows Sense
-  solar meanwhile if configured, and reconnects with backoff.
+  stale after several minutes. Bounded fast reconnect: the dashboard
+  detects that (no message for 45 seconds), shows Sense solar
+  meanwhile if configured, and reconnects after 60 seconds — at most
+  12 fast reconnects per hour, then it falls back to a 15-minute
+  retry. If connecting itself fails, it backs off 15/30/60 minutes
+  and leaves the gateway alone. Each cycle is logged (connected
+  time, frames, gap) so you can judge whether it works; if the
+  gateway wedges for longer, switch back to gentle polling.
+
+### Night rest
+
+**Rest gateway at night (sunset to sunrise)** is a toggle on the PVS6
+gateway card, on by default. If you're facing gateway issues, use
+this setting to prevent polling during night time (sunset to sunrise,
+based on your ZIP code). This doesn't impact Sense. Sunset and
+sunrise are computed for your forecast ZIP code (Solar forecast
+card) — the card summary shows tonight's times so you can check
+them. The gateway rests from 30 minutes after sunset until 30
+minutes before sunrise: no polling, no live stream, no device-list
+fetches, and no gateway-offline alerts. Sense keeps home and grid
+live overnight, solar reads ~0, the header Gateway icon shows
+resting, and contact resumes before sunrise with a backfill run.
+Save & test connection still works on demand while resting. Without
+a forecast ZIP, a fixed 6:00 PM–7:00 AM window is used instead.
+Turn it off to contact the gateway around the clock.
 
 Either way, grid direction is shown as **grid in** (pulling from the
 utility) or **grid out** (exporting excess solar).
@@ -157,9 +188,16 @@ missing days show as gaps, never zeros.
 ## Troubleshooting
 
 - **Gateway offline / stream stale** — check gateway power, network,
-  and that its IP hasn't changed (a DHCP reservation helps). If the
-  live stream repeatedly goes stale, switch the PVS6 card to gentle
-  polling; history backfill fills any gaps meanwhile.
+  and that its IP hasn't changed (a DHCP reservation helps). Brief
+  stale cycles that reconnect on their own after ~60 seconds are the
+  bounded fast-reconnect experiment working; check the cycle log
+  lines in `collector.log`. If connecting itself fails, the gateway
+  wedges for longer, or fast reconnects hit their hourly cap
+  routinely, switch the PVS6 card to gentle polling; history
+  backfill fills any gaps meanwhile. At night the gateway may simply
+  be resting (sunset-to-sunrise night rest, on by default) — the
+  header icon and PVS6 card say so, Sense stays live, and contact
+  resumes before sunrise.
 - **SunStrong backfill login fails (HTTP 500)** — this is a
   server-side rejection that can happen even with correct credentials
   while the phone app still signs in. Sense backfill continues
@@ -197,8 +235,10 @@ and are sent only to those services' own sign-in endpoints.
   is capped at a gentle cadence regardless of the Settings interval or an
   open tab, and the WebSocket stream can still go stale after several
   minutes on some units — the dashboard detects that, falls back to
-  Sense solar when available, and reconnects with backoff rather than
-  hammering the gateway.
+  Sense solar when available, and reconnects under a bounded
+  fast-reconnect cap (connect failures still back off gently) rather
+  than hammering the gateway. Night rest keeps it untouched from
+  sunset to sunrise.
 - Grid sign: the PVS6 reports `net_p` positive when the grid is
   supplying the home (importing); the dashboard converts this at the
   boundary.
@@ -207,6 +247,44 @@ and are sent only to those services' own sign-in endpoints.
 - Panels reading error / 0 W at night is normal.
 
 ## What's new
+
+### v2.9.23–v2.9.25
+
+**Enhancements**
+
+- **Bounded 60-second fast reconnect** (v2.9.23) — when a healthy
+  live stream goes stale (no message for 45 seconds), the dashboard
+  reconnects after 60 seconds instead of waiting 15 minutes, capped
+  at 12 fast reconnects per rolling hour before falling back to a
+  15-minute retry. Enable/connect failures keep the gentle
+  15/30/60-minute backoff, a stream healthy for over 30 minutes
+  resets the counters, the gateway-offline alert floor is 10 minutes
+  in stream mode (no alert spam per cycle), and each cycle is logged
+  (connected time, frames, gap, attempt) so the experiment can be
+  judged from the log. Sense solar covers the gaps, source-labelled.
+- **Night rest, sunset to sunrise** (v2.9.24) — a PVS6-card setting,
+  on by default: "If you're facing gateway issues, use this setting
+  to prevent polling during night time (sunset to sunrise, based on
+  your ZIP code). This doesn't impact Sense." Sunset/sunrise are
+  computed from the forecast ZIP's coordinates and shown on the
+  card; the gateway rests from 30 minutes after sunset until 30
+  minutes before sunrise (no polling, streaming, device-list
+  fetches, or offline alerts), Sense keeps home and grid live
+  overnight, and contact resumes before sunrise with a backfill run.
+  Without a forecast ZIP a fixed 6:00 PM–7:00 AM window is used.
+
+**Bug fixes**
+
+- **All line charts blank since v2.9.16** (v2.9.25) — `drawChart()`
+  referenced a variable that only exists in the bar-chart code, so
+  every line-chart draw threw a JavaScript `ReferenceError` after
+  clearing the canvas and before painting axes: Overview Today,
+  History production-vs-consumption, and Forecast hourly rendered
+  completely empty (bar charts were unaffected; the data was fine).
+  Fixed, plus sparse-data guards (null/NaN can't poison the scale,
+  single points render, gaps over 2 hours break the line instead of
+  sloping across missing hours) and backfilled points are labelled
+  "(hourly avg)" in tooltips.
 
 ### v2.9.17–v2.9.22
 

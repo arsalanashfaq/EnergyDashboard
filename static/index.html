@@ -338,12 +338,16 @@
       <label>Gateway serial (leave blank to keep saved) <input id="sSerial" type="text" placeholder="••••••••"></label>
       <p class="set-group-label">How the dashboard talks to the gateway</p>
       <label class="radio-card"><input type="radio" name="sPvsMode" value="poll"> <span><b>Check every 15 minutes (gentle polling)</b><br><span class="sub">Gentle on the gateway; solar updates in steps. Sense still streams live.</span></span></label>
-      <label class="radio-card"><input type="radio" name="sPvsMode" value="websocket"> <span><b>Live stream (WebSocket)</b><br><span class="sub">Updates about every second, no repeated polling; falls back to Sense solar if the stream drops.</span></span></label>
+      <label class="radio-card"><input type="radio" name="sPvsMode" value="websocket"> <span><b>Live stream (WebSocket)</b><br><span class="sub">Updates about every second, no repeated polling; if the stream goes stale it reconnects after 60 seconds (max 12/hour) and falls back to Sense solar meanwhile.</span></span></label>
       <div id="pollWrap">
       <label>Background poll interval (seconds) <input id="sPoll" type="number" min="15" step="5"></label>
       <p class="note" id="pollNote">PVS6 polling stays gentle even while this dashboard is open: livedata at most every 15 minutes, device list hourly — that 15-minute cap wins over a faster interval here; a slower one still applies. Sense still streams live.</p>
       </div>
-            <p class="set-group-label">System</p>
+            <p class="set-group-label">Night rest</p>
+      <label class="check"><input id="sNightQuiet" type="checkbox"> Rest gateway at night (sunset to sunrise)</label>
+      <p class="note">If you're facing gateway issues, use this setting to prevent polling during night time (sunset to sunrise, based on your ZIP code). This doesn't impact Sense — Sense keeps updating home and grid as usual.</p>
+      <p class="note" id="nqSunTimes">Sunset/sunrise come from your forecast ZIP code. While resting, the dashboard does not poll or stream from the gateway, and contact resumes before sunrise. Save &amp; test connection still works on demand.</p>
+      <p class="set-group-label">System</p>
 
       <label>System size (kW — blank = panel watts × panels) <input id="sCapacityKw" type="number" min="0" step="0.01"></label>
       <label>Panel rating (watts per panel) <input id="sPanelW" type="number" min="0" step="1"></label>

@@ -697,6 +697,9 @@ body.pz header .hstat.st-on { color: var(--green); }
 body.pz header .hstat.st-warn { color: #b45309; }
 :root[data-theme="dark"] body.pz header .hstat.st-warn { color: #fbbf24; }
 body.pz header .hstat.st-off { color: var(--muted); }
+body.pz header .hstat.st-rest { color: #64748b; }
+:root[data-theme="dark"] body.pz header .hstat.st-rest { color: #94a3b8; }
+body.pz header .hstat.st-rest .hstat-dot { background: #64748b; }
 body.pz header .hstat-dot {
   position: absolute; top: 3px; right: 5px; width: 7px; height: 7px;
   border-radius: 50%; border: 1.5px solid var(--card-solid); background: var(--muted);

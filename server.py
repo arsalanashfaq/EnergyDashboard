@@ -11,6 +11,7 @@ import calendar as cal
 import csv
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -44,6 +45,7 @@ STARTED = time.time()
 DEFAULTS = {
     "host": "", "serial": "", "poll_seconds": 60,
     "pvs_connection_mode": "poll", "pvs_ws_port": 9002,
+    "pvs_night_quiet": True,
     "expected_panels": 0, "retention_days": 365,
     "webhook_url": "", "ha_webhook_url": "",
     "alerts": {
@@ -202,6 +204,209 @@ def log_event(kind, msg):
             f.write(f"{datetime.now().isoformat(timespec='seconds')} [{kind}] {entry['msg']}\n")
     except OSError:
         pass
+
+
+# ---------------- PVS6 night quiet hours (v2.9.24) ----------------
+# Sunset -> sunrise the gateway rests: no polling, no WebSocket
+# connect/reconnect/telemetry-enable, no device-list fetch. Sense keeps
+# home/grid live. Sunrise/sunset are computed (NOAA algorithm, stdlib
+# only) from the configured forecast ZIP's coordinates — geocode cache
+# first, then a zippopotam lookup for that ZIP. Only when no ZIP/coords
+# are available does a fixed 18:00-07:00 local window apply, and that
+# fallback is logged and shown in Settings. Quiet starts 30 min after
+# sunset and ends 30 min before sunrise (twilight production is
+# negligible). State is computed from the clock, never stored, so it
+# survives restarts and handles DST/date rollover.
+
+NQ_BUFFER_SECONDS = 1800
+NQ_FALLBACK_START = (18, 0)   # local, only when no ZIP coords
+NQ_FALLBACK_END = (7, 0)
+_nq_lock = threading.Lock()
+_nq_active = None             # last observed quiet state (transitions)
+_nq_geo_attempted = set()     # ZIPs already looked up this process
+_nq_fallback_logged = set()   # fallback reasons already logged
+
+
+def pvs_night_quiet_enabled():
+    return config.get("pvs_night_quiet", True) is not False
+
+
+def _nq_tz():
+    name = str((config.get("backfill") or {}).get("timezone") or "").strip()
+    if name:
+        try:
+            from zoneinfo import ZoneInfo
+            return ZoneInfo(name)
+        except Exception:
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+def _sun_times_utc(day, lat, lon):
+    """NOAA sunrise/sunset for a local date at lat/lon.
+
+    Returns (sunrise_epoch, sunset_epoch) or None for polar day/night
+    or invalid coordinates. Epochs are absolute, so local conversion
+    (and DST) is handled by the caller's timezone."""
+    try:
+        lat = float(lat); lon = float(lon)
+    except (TypeError, ValueError):
+        return None
+    if not (-90 < lat < 90 and -180 <= lon <= 180):
+        return None
+    doy = day.timetuple().tm_yday
+    # Fractional year (radians), evaluated at local noon.
+    gamma = 2 * math.pi / 365.0 * (doy - 1 + 0.5)
+    eqtime = 229.18 * (0.000075 + 0.001868 * math.cos(gamma)
+                       - 0.032077 * math.sin(gamma)
+                       - 0.014615 * math.cos(2 * gamma)
+                       - 0.040849 * math.sin(2 * gamma))  # minutes
+    decl = (0.006918 - 0.399912 * math.cos(gamma)
+            + 0.070257 * math.sin(gamma)
+            - 0.006758 * math.cos(2 * gamma)
+            + 0.000907 * math.sin(2 * gamma)
+            - 0.002697 * math.cos(3 * gamma)
+            + 0.00148 * math.sin(3 * gamma))  # radians
+    lat_r = math.radians(lat)
+    cos_ha = (math.cos(math.radians(90.833))
+              / (math.cos(lat_r) * math.cos(decl))
+              - math.tan(lat_r) * math.tan(decl))
+    if cos_ha < -1 or cos_ha > 1:
+        return None  # polar day/night: no sunrise/sunset that date
+    ha = math.degrees(math.acos(cos_ha))
+    sunrise_min_utc = 720 - 4 * (lon + ha) - eqtime
+    sunset_min_utc = 720 - 4 * (lon - ha) - eqtime
+    # Anchor on the UTC midnight of the local date's calendar day; the
+    # minute offsets may land in the neighbouring UTC day, which the
+    # epoch arithmetic handles.
+    utc_midnight = cal.timegm((day.year, day.month, day.day, 0, 0, 0, 0, 0, 0))
+    return (utc_midnight + sunrise_min_utc * 60,
+            utc_midnight + sunset_min_utc * 60)
+
+
+def _nq_coords():
+    """(lat, lon, zip5, place) from the forecast ZIP, or (None,...).
+
+    Order: lat/lon stored in forecast config, geocode disk cache for
+    the ZIP, then one zippopotam lookup per ZIP per process."""
+    fc = config.get("forecast") or {}
+    zip5 = str(fc.get("zip") or "").strip()
+    lat, lon = fc.get("lat"), fc.get("lon")
+    if lat is not None and lon is not None:
+        try:
+            return float(lat), float(lon), zip5, ""
+        except (TypeError, ValueError):
+            pass
+    if not (len(zip5) == 5 and zip5.isdigit()):
+        return None, None, zip5, ""
+    _geo_load_disk()
+    hit = _geo_cache.get(zip5)
+    if hit and "lat" in hit and "lon" in hit:
+        return float(hit["lat"]), float(hit["lon"]), zip5, hit.get("place", "")
+    if zip5 in _nq_geo_attempted:
+        return None, None, zip5, ""
+    _nq_geo_attempted.add(zip5)
+    try:
+        g = _geocode(zip5)
+        return float(g["lat"]), float(g["lon"]), zip5, g.get("place", "")
+    except Exception as e:
+        log_event("info", f"night quiet: could not geocode forecast ZIP "
+                          f"{zip5} ({e}); using fallback window")
+        return None, None, zip5, ""
+
+
+def night_quiet_info(now=None):
+    """Current quiet state + tonight's window, computed fresh.
+
+    Keys: enabled, quiet, source ("zip"/"fallback"/"off"), zip, place,
+    sunrise_ts/sunset_ts (today, local date), quiet_start_ts and
+    resume_ts (the current or next quiet window)."""
+    now = time.time() if now is None else now
+    tz = _nq_tz()
+    local = datetime.fromtimestamp(now, tz)
+    info = {"enabled": pvs_night_quiet_enabled(), "quiet": False,
+            "source": "off", "zip": "", "place": "",
+            "sunrise_ts": None, "sunset_ts": None,
+            "quiet_start_ts": None, "resume_ts": None,
+            "buffer_minutes": NQ_BUFFER_SECONDS // 60}
+    if not info["enabled"]:
+        return info
+    lat, lon, zip5, place = _nq_coords()
+    info["zip"] = zip5
+    info["place"] = place
+    today = local.date()
+    intervals = []  # (quiet_start_epoch, resume_epoch)
+    if lat is not None:
+        suns = {}
+        ok = True
+        for delta in (-1, 0, 1, 2):
+            d = today + timedelta(days=delta)
+            st = _sun_times_utc(d, lat, lon)
+            if st is None:
+                ok = False
+                break
+            suns[delta] = st
+        if ok:
+            info["source"] = "zip"
+            info["sunrise_ts"], info["sunset_ts"] = suns[0]
+            for delta in (-1, 0, 1):
+                intervals.append((suns[delta][1] + NQ_BUFFER_SECONDS,
+                                  suns[delta + 1][0] - NQ_BUFFER_SECONDS))
+    if not intervals:
+        info["source"] = "fallback"
+        reason = "no forecast ZIP" if not zip5 else "no coordinates for ZIP"
+        if reason not in _nq_fallback_logged:
+            _nq_fallback_logged.add(reason)
+            log_event("info", f"night quiet: {reason}; using fixed "
+                              f"18:00-07:00 local window (add a forecast "
+                              f"ZIP in Settings for sunset/sunrise)")
+        for delta in (-1, 0, 1):
+            d = today + timedelta(days=delta)
+            start = datetime(d.year, d.month, d.day, *NQ_FALLBACK_START,
+                             tzinfo=tz).timestamp()
+            end_d = d + timedelta(days=1)
+            end = datetime(end_d.year, end_d.month, end_d.day,
+                           *NQ_FALLBACK_END, tzinfo=tz).timestamp()
+            intervals.append((start, end))
+        # Display-only sunrise/sunset = the fallback window edges today.
+        info["sunset_ts"] = intervals[1][0]
+        info["sunrise_ts"] = intervals[0][1]
+    for start, end in intervals:
+        if start <= now < end:
+            info["quiet"] = True
+            info["quiet_start_ts"], info["resume_ts"] = start, end
+            return info
+    upcoming = [(s, e) for s, e in intervals if s > now]
+    if upcoming:
+        info["quiet_start_ts"], info["resume_ts"] = min(upcoming)
+    return info
+
+
+def _nq_clock(ts):
+    if not ts:
+        return "—"
+    return datetime.fromtimestamp(ts, _nq_tz()).strftime(
+        "%I:%M %p").lstrip("0")
+
+
+def log_night_quiet_startup():
+    info = night_quiet_info()
+    if not info["enabled"]:
+        log_event("info", "night quiet: off (gateway contacted 24h)")
+        return info
+    src = (f"ZIP {info['zip']}" + (f" ({info['place']})" if info["place"]
+           else "")) if info["source"] == "zip" else "fallback window"
+    log_event("info",
+              f"night quiet: sunset {_nq_clock(info['sunset_ts'])}, "
+              f"sunrise {_nq_clock(info['sunrise_ts'])} ({src}); "
+              f"gateway rests {_nq_clock(info['quiet_start_ts'])}-"
+              f"{_nq_clock(info['resume_ts'])}"
+              + (" (resting now)" if info["quiet"] else ""))
+    return info
+
+
+def night_quiet_active(now=None):
+    return night_quiet_info(now)["quiet"]
 
 
 # ---------------- PVS6 client ----------------
@@ -505,11 +710,18 @@ def evaluate_alerts(live):
     now = datetime.now()
     found = {}
     last_ok = state["last_success"]
-    if not last_ok or time.time() - last_ok > a["gateway_offline_minutes"] * 60:
-        found["gateway_offline"] = ("critical", f"Gateway offline — no successful PVS6 update for over {a['gateway_offline_minutes']} min. Last error: {state['last_error'] or 'none yet'}")
+    # WebSocket fast-reconnect experiment: brief stale/reconnect cycles
+    # are expected, so the offline alert has a 10-minute floor in stream
+    # mode (a larger user setting still wins) to avoid alert spam.
+    offline_minutes = a["gateway_offline_minutes"]
+    if pvs_connection_mode() == "websocket":
+        offline_minutes = max(offline_minutes, 10)
+    quiet = night_quiet_active()
+    if not quiet and (not last_ok or time.time() - last_ok > offline_minutes * 60):
+        found["gateway_offline"] = ("critical", f"Gateway offline — no successful PVS6 update for over {offline_minutes} min. Last error: {state['last_error'] or 'none yet'}")
     if live:
         mins = now.hour * 60 + now.minute
-        if a["low_production_enabled"] and hhmm(a["low_production_start"]) <= mins <= hhmm(a["low_production_end"]) and live["pv_kw"] < a["low_production_kw"]:
+        if not quiet and a["low_production_enabled"] and hhmm(a["low_production_start"]) <= mins <= hhmm(a["low_production_end"]) and live["pv_kw"] < a["low_production_kw"]:
             found["low_production"] = ("warning", f"Low production: {live['pv_kw']:.2f} kW between {a['low_production_start']}–{a['low_production_end']} (threshold {a['low_production_kw']} kW)")
         expected = int(config.get("expected_panels") or 0)
         if live["panels"]:
@@ -520,10 +732,10 @@ def evaluate_alerts(live):
         # 2-minute grace expires (then it is a real problem).
         startup_grace = (not state.get("panels_seen")
                          and time.time() - STARTED < 120)
-        if (a["missing_inverters_enabled"] and not startup_grace
+        if (not quiet and a["missing_inverters_enabled"] and not startup_grace
                 and len(live["panels"]) < expected):
             found["missing_inverters"] = ("critical", f"Missing inverters: {len(live['panels'])} of {expected} panels reporting")
-        if live["pv_kw"] > 0.3 and live.get("pvs_time"):
+        if not quiet and live["pv_kw"] > 0.3 and live.get("pvs_time"):
             stale = [p for p in live["panels"]
                      if panel_last_seen_epoch(p["last_seen"]) and live["pvs_time"] - panel_last_seen_epoch(p["last_seen"]) > 2700]
             if stale:
@@ -1225,9 +1437,11 @@ def _apply_sense_solar_fallback(sv):
         pv_kw = round(max(0.0, float(sv["solar_w"])) / 1000.0, 3)
     except (TypeError, ValueError):
         return False
+    quiet = night_quiet_active()
     history_live = None
     with lock:
-        if state.get("connected") or not state.get("consecutive_failures"):
+        if state.get("connected") or (not state.get("consecutive_failures")
+                                       and not quiet):
             return False
         live = dict(state.get("live") or {})
         if live.get("pv_source") != "sense":
@@ -1244,7 +1458,7 @@ def _apply_sense_solar_fallback(sv):
         live["solar_fallback"] = True
         live["devices_stale"] = True
         live["sense"] = sv
-        if sense_wanted() and sv.get("home_w") is not None:
+        if (sense_wanted() or quiet) and sv.get("home_w") is not None:
             try:
                 home_kw = round(float(sv["home_w"]) / 1000.0, 3)
             except (TypeError, ValueError):
@@ -1281,7 +1495,8 @@ def _stream_push():
     push it to any open browsers (rate-limited by the caller)."""
     sv = sense_public()
     sense_observe(sv)
-    if not state.get("connected") and state.get("consecutive_failures"):
+    if not state.get("connected") and (state.get("consecutive_failures")
+                                        or night_quiet_active()):
         _apply_sense_solar_fallback(sv)
     else:
         with lock:
@@ -2043,14 +2258,22 @@ def get_forecast():
 # livedata JSON about once a second over a persistent WebSocket
 # (ws://<host>:9002, no auth on the stream itself). No repeated
 # livedata requests, logins, or TLS handshakes. The device list is
-# still fetched at most hourly for panels/lifetime/supervisor, and
-# reconnects back off 15/30/60 minutes exactly like poll failures —
-# deliberately unlike fast-retrying reference clients, because the
-# whole point is to leave a fragile gateway alone when it is down.
+# still fetched at most hourly for panels/lifetime/supervisor.
+# v2.9.23 bounded fast-reconnect experiment: live evidence showed the
+# stream going stale ~5.5-7 minutes after connect despite 30s pings,
+# and a manual restart recovering immediately. So a stream that was
+# healthy (received power messages) and then goes stale/drops now
+# reconnects after 60s, capped at 12 fast reconnects per rolling
+# hour. If enable/connect itself fails — gateway truly down — the
+# old 15/30/60-minute backoff still applies: leave it alone.
 # Stdlib only: the Sense stream's websocket-client package is optional
 # on the Mac, so this client speaks RFC 6455 over a raw socket.
 
-PVS_WS_STALE_SECONDS = 90
+PVS_WS_STALE_SECONDS = 45
+PVS_WS_FAST_RECONNECT_SECONDS = 60
+PVS_WS_FAST_RECONNECT_CAP = 12        # per rolling hour, then 15-min retry
+PVS_WS_FAST_RECONNECT_WINDOW = 3600
+PVS_WS_HEALTHY_RESET_SECONDS = 1800   # >30 min healthy resets counters
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _ws_gen = 0
 _ws_client = None
@@ -2072,22 +2295,39 @@ class PVSWebSocketClient:
     Calls on_params(dict) for each {"notification": "power", ...}
     message, on_failure(error, delay_seconds, next_retry_ts) after
     each failed attempt or dropped connection, and
-    on_state(state) with "connecting"/"connected". run() blocks
-    until stop() is called; reconnects use the gentle-polling
-    backoff ladder, never a fast retry."""
+    on_state(state) with "connecting"/"connected", and
+    on_cycle(info) once per ended cycle with connected duration,
+    frame count, stale gap, delay and reconnect attempt count.
+    run() blocks until stop() is called. A cycle that received
+    power messages then went stale/dropped reconnects fast (60s,
+    capped); a cycle that never got a message (enable/connect
+    failure) uses the gentle 15/30/60 backoff ladder."""
 
     def __init__(self, host, port=9002, on_params=None, on_failure=None,
-                 on_state=None, enable_callback=None,
+                 on_state=None, enable_callback=None, on_cycle=None,
                  backoff=PVS_FAILURE_BACKOFF,
-                 stale_seconds=PVS_WS_STALE_SECONDS, connect_timeout=10):
+                 stale_seconds=PVS_WS_STALE_SECONDS, connect_timeout=10,
+                 fast_reconnect_seconds=PVS_WS_FAST_RECONNECT_SECONDS,
+                 fast_reconnect_cap=PVS_WS_FAST_RECONNECT_CAP,
+                 fast_reconnect_window=PVS_WS_FAST_RECONNECT_WINDOW,
+                 healthy_reset_seconds=PVS_WS_HEALTHY_RESET_SECONDS):
         self.host, self.port = host, int(port)
         self.on_params = on_params or (lambda params: None)
         self.on_failure = on_failure or (lambda e, d, nxt: None)
         self.on_state = on_state or (lambda s: None)
         self.enable_callback = enable_callback
+        self.on_cycle = on_cycle or (lambda info: None)
         self.backoff = tuple(backoff) or PVS_FAILURE_BACKOFF
         self.stale_seconds = stale_seconds
         self.connect_timeout = connect_timeout
+        self.fast_reconnect_seconds = fast_reconnect_seconds
+        self.fast_reconnect_cap = fast_reconnect_cap
+        self.fast_reconnect_window = fast_reconnect_window
+        self.healthy_reset_seconds = healthy_reset_seconds
+        self._fast_reconnects = []   # monotonic stamps, rolling window
+        self._last_power_at = None   # monotonic, across cycles
+        self._cycle_frames = 0
+        self._cycle_connected_at = None
         self._stop = threading.Event()
         self._sock = None
         self._send_lock = threading.Lock()
@@ -2113,6 +2353,9 @@ class PVSWebSocketClient:
         failures = 0
         while not self._stop.is_set():
             got_message = False
+            cycle_start = time.monotonic()
+            self._cycle_frames = 0
+            self._cycle_connected_at = None
             try:
                 self.on_state("connecting")
                 if self.enable_callback is not None:
@@ -2124,10 +2367,55 @@ class PVSWebSocketClient:
             except Exception as e:
                 if self._stop.is_set():
                     break
-                if got_message:
+                # Stale/drop raises out of _connect_once, so its return
+                # value never lands; frames received is the truth.
+                got_message = got_message or self._cycle_frames > 0
+                now = time.monotonic()
+                connected_for = (now - self._cycle_connected_at
+                                 if self._cycle_connected_at else 0.0)
+                # A long healthy stream resets both counters.
+                if connected_for > self.healthy_reset_seconds:
+                    self._fast_reconnects = []
                     failures = 0
-                delay = self.backoff[min(failures, len(self.backoff) - 1)]
-                failures += 1
+                self._fast_reconnects = [
+                    t for t in self._fast_reconnects
+                    if now - t < self.fast_reconnect_window]
+                cap_hit = False
+                if got_message and len(self._fast_reconnects) < self.fast_reconnect_cap:
+                    # Healthy stream went stale/dropped: bounded fast
+                    # reconnect (the experiment).
+                    delay = self.fast_reconnect_seconds
+                    self._fast_reconnects.append(now)
+                    failures = 0
+                    mode = "fast"
+                elif got_message:
+                    # Cap reached: fall back to the 15-minute retry.
+                    delay = self.backoff[0]
+                    cap_hit = True
+                    mode = "cap"
+                else:
+                    # Enable/connect itself failed (or no message ever
+                    # arrived): gateway truly down, gentle backoff.
+                    delay = self.backoff[min(failures, len(self.backoff) - 1)]
+                    failures += 1
+                    mode = "backoff"
+                since_power = (now - self._last_power_at
+                               if self._last_power_at else now - cycle_start)
+                info = {
+                    "error": str(e),
+                    "connected_seconds": round(connected_for, 1),
+                    "frames": self._cycle_frames,
+                    "stale_gap_seconds": round(since_power + delay, 1),
+                    "delay_seconds": delay,
+                    "mode": mode,
+                    "cap_hit": cap_hit,
+                    "fast_reconnects_last_hour": len(self._fast_reconnects),
+                    "reconnect_attempt": len(self._fast_reconnects),
+                }
+                try:
+                    self.on_cycle(info)
+                except Exception:
+                    pass
                 try:
                     self.on_failure(e, delay, time.time() + delay)
                 except Exception:
@@ -2145,6 +2433,7 @@ class PVSWebSocketClient:
         got_message = False
         try:
             buf = self._handshake(sock)
+            self._cycle_connected_at = time.monotonic()
             self.on_state("connected")
             last_frame = time.monotonic()
             last_power = last_frame
@@ -2200,6 +2489,8 @@ class PVSWebSocketClient:
                             and isinstance(data.get("params"), dict)):
                         got_message = True
                         last_power = time.monotonic()
+                        self._last_power_at = last_power
+                        self._cycle_frames += 1
                         self.on_params(data["params"])
             return got_message
         finally:
@@ -2419,6 +2710,26 @@ def _ws_on_failure(gen, error, delay, next_retry):
     broadcast_status()
 
 
+def _ws_on_cycle(gen, info):
+    """One info line per stream cycle so the experiment is quantifiable
+    from collector.log: how long it stayed connected, how many power
+    frames arrived, the expected stale gap until the next attempt,
+    and which reconnect path was taken."""
+    if gen != _ws_gen or pvs_connection_mode() != "websocket":
+        return
+    note = ""
+    if info.get("cap_hit"):
+        note = (f" — fast-reconnect cap reached "
+                f"({PVS_WS_FAST_RECONNECT_CAP}/hour), using 15-min retry")
+    log_event("info",
+              f"PVS6 websocket cycle: connected "
+              f"{info['connected_seconds']:.0f}s, {info['frames']} frames, "
+              f"stale gap ~{info['stale_gap_seconds']:.0f}s, "
+              f"reconnect attempt {info['reconnect_attempt']} "
+              f"({info['mode']}, retry in {int(info['delay_seconds'])}s)"
+              f"{note} — {info['error']}")
+
+
 def restart_pvs_collectors():
     """Settings changed host/serial/mode: stop the stream client (the
     collector thread restarts it with the new settings) and clear
@@ -2433,9 +2744,63 @@ def restart_pvs_collectors():
         state["ws_next_retry"] = None
 
 
+def night_quiet_tick():
+    """Observe quiet transitions (called by collector loops).
+
+    Entering quiet: stop the stream client, mark resting, clear the
+    gateway-offline alert path, hand live values to Sense. Resuming:
+    clear cooldowns so polling/stream reconnect immediately and run
+    the morning backfill. Returns the current info dict."""
+    global _nq_active
+    info = night_quiet_info()
+    quiet = info["quiet"]
+    with _nq_lock:
+        prev = _nq_active
+        _nq_active = quiet
+    if prev is None:
+        if quiet:
+            with lock:
+                state["connected"] = False
+                state["ws_state"] = "resting"
+            if _ws_client is not None:
+                _ws_client.stop()
+        return info
+    if quiet and not prev:
+        log_event("info", f"night quiet: gateway resting until sunrise "
+                          f"({_nq_clock(info['resume_ts'])}); Sense stays live")
+        if _ws_client is not None:
+            _ws_client.stop()
+        with lock:
+            state["connected"] = False
+            state["ws_state"] = "resting"
+            state["ws_next_retry"] = info["resume_ts"]
+        sv = sense_fetch()
+        sense_observe(sv)
+        _apply_sense_solar_fallback(sv)
+        evaluate_alerts(state.get("live"))
+        broadcast_status()
+    elif prev and not quiet:
+        log_event("info", "night quiet: sunrise — resuming gateway contact")
+        with lock:
+            state["next_poll_after"] = 0
+            state["ws_next_retry"] = None
+            if state.get("ws_state") == "resting":
+                state["ws_state"] = "off"
+        if (config.get("backfill") or {}).get("enabled"):
+            bf_start(manual=False)
+        broadcast_status()
+    return info
+
+
 def pvs_ws_collector():
     global _ws_client
     while True:
+        info = night_quiet_tick()
+        if info["quiet"]:
+            with lock:
+                state["ws_state"] = "resting"
+            time.sleep(10)
+            continue
         if pvs_connection_mode() != "websocket" or not configured():
             with lock:
                 if state.get("ws_state") != "off":
@@ -2463,7 +2828,8 @@ def pvs_ws_collector():
             on_params=lambda params: (gen == _ws_gen
                                       and apply_ws_params(params)),
             on_failure=lambda e, d, nxt: _ws_on_failure(gen, e, d, nxt),
-            on_state=on_state, enable_callback=enable)
+            on_state=on_state, enable_callback=enable,
+            on_cycle=lambda info: _ws_on_cycle(gen, info))
         _ws_client = client
         log_event("info", "PVS6 websocket mode: enabling telemetry stream")
         try:
@@ -2480,6 +2846,19 @@ def pvs_ws_watchdog():
     last_eval = 0.0
     while True:
         time.sleep(30)
+        info = night_quiet_tick()
+        if info["quiet"]:
+            # No device-list fetch while resting; keep Sense live and
+            # alerts evaluated (gateway-offline is suppressed).
+            sv = sense_fetch()
+            sense_observe(sv)
+            _apply_sense_solar_fallback(sv)
+            now = time.time()
+            if now - last_eval >= 60:
+                last_eval = now
+                evaluate_alerts(state.get("live"))
+                broadcast_status()
+            continue
         if pvs_connection_mode() != "websocket" or not configured():
             continue
         try:
@@ -2535,6 +2914,8 @@ def effective_poll_seconds():
 def poll_once(manual=False):
     if not configured():
         return False
+    if night_quiet_active():
+        return False  # resting until sunrise; manual test still works
     if pvs_connection_mode() == "websocket":
         return False  # livedata arrives by stream; never poll it
     if time.time() < state.get("next_poll_after", 0):
@@ -2611,6 +2992,17 @@ def poll_once(manual=False):
 def poller():
     prune_history()
     while True:
+        info = night_quiet_tick()
+        if info["quiet"]:
+            if pvs_connection_mode() != "websocket":
+                # Sense keeps home/grid live while the gateway rests.
+                sv = sense_fetch()
+                sense_observe(sv)
+                _apply_sense_solar_fallback(sv)
+                evaluate_alerts(state.get("live"))
+                broadcast_status()
+            time.sleep(30)
+            continue
         if pvs_connection_mode() == "websocket":
             time.sleep(10)
             continue
@@ -2624,7 +3016,7 @@ def poller():
 
 
 def test_connection():
-    if pvs_connection_mode() == "websocket":
+    if pvs_connection_mode() == "websocket" and not night_quiet_active():
         live = state.get("live") or {}
         return {"ok": bool(state.get("connected")), "latency_ms": 0,
                 "panels": len(live.get("panels") or []),
@@ -2634,7 +3026,7 @@ def test_connection():
                 (state.get("last_error") or "websocket not connected yet")}
     t0 = time.time()
     wait = state.get("next_poll_after", 0) - time.time()
-    if wait > 0 and state.get("consecutive_failures"):
+    if wait > 0 and state.get("consecutive_failures") and not night_quiet_active():
         return {"ok": False, "latency_ms": 0,
                 "error": f"PVS6 cooldown after failed polls — next attempt in {int(wait // 60) + 1} min (gentle polling)"}
     try:
@@ -2664,7 +3056,8 @@ def health():
             "active_alerts": len(state["active_alerts"]),
             "consecutive_failures": state.get("consecutive_failures", 0),
             "next_poll_after": state.get("next_poll_after") or None,
-            "sense_ok": _sense["ok"], "version": "2.9.22",
+            "sense_ok": _sense["ok"], "version": "2.9.25",
+            "night_quiet": night_quiet_info(),
             "pvs_connection_mode": pvs_connection_mode(),
             "ws_state": state.get("ws_state", "off"),
             "ws_last_message": state.get("ws_last_message"),
@@ -3728,8 +4121,17 @@ class Handler(BaseHTTPRequestHandler):
             recs = read_history()
             pts = [r for r in recs if s.timestamp() <= r["ts"] <= e.timestamp()]
             step = max(1, len(pts) // 600)
-            series = [{"ts": r["ts"], "pv_kw": r.get("pv_kw"), "home_kw": r.get("home_kw"),
-                       "grid_kw": r.get("grid_kw")} for r in pts[::step]]
+            # Backfilled hourly records store energy (kWh for the hour =
+            # average kW); fall back to it so older kWh-only records
+            # still plot. Labelled backfill for the tooltip.
+            def _kw(r, kw_key, kwh_key):
+                v = r.get(kw_key)
+                return v if v is not None else r.get(kwh_key)
+            series = [{"ts": r["ts"], "pv_kw": _kw(r, "pv_kw", "pv_kwh"),
+                       "home_kw": _kw(r, "home_kw", "home_kwh"),
+                       "grid_kw": r.get("grid_kw"),
+                       "backfill": bool(r.get("backfill"))}
+                      for r in pts[::step]]
             return self._json({"period": period, "summary": summarize(recs, s, e),
                                "series": series, "daily": daily_totals(recs, s, e)})
         if path == "/api/devices":
@@ -3804,6 +4206,7 @@ class Handler(BaseHTTPRequestHandler):
                     or pvs_connection_mode() != old_mode):
                 _client = None
                 restart_pvs_collectors()
+            night_quiet_tick()
             log_event("info", "settings saved")
             ok = poll_once(manual=True)
             return self._json({"ok": True, "connected": state["connected"],
@@ -3938,7 +4341,8 @@ class Server(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     load_config()
-    log_event("info", f"Energy Dashboard v2.9.22 candidate (gentle PVS6 polling or WebSocket stream, Sense solar fallback, PVS6 + Sense instrument table, slim capacity bar, SunStrong/Sense history backfill, settings status cards, polished, forecast disk cache + Open-Meteo fallback, header status icons, documentation/help update) starting on port {PORT}")
+    log_night_quiet_startup()
+    log_event("info", f"Energy Dashboard v2.9.25 candidate (gentle PVS6 polling or WebSocket stream with bounded 60s fast reconnect, night quiet hours sunset-to-sunrise by forecast ZIP, Sense solar fallback, PVS6 + Sense instrument table, slim capacity bar, SunStrong/Sense history backfill, settings status cards, polished, forecast disk cache + Open-Meteo fallback, header status icons, documentation/help update) starting on port {PORT}")
     threading.Thread(target=poller, daemon=True).start()
     threading.Thread(target=pvs_ws_collector, daemon=True).start()
     threading.Thread(target=pvs_ws_watchdog, daemon=True).start()

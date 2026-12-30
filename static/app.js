@@ -33,6 +33,10 @@ function setHeaderStatus(el, state, label, detail) {
   el.setAttribute("aria-label", label);
   el.title = detail || label;
 }
+function fmtClockTs(ts) {
+  return ts ? new Date(ts * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}) : "—";
+}
+function nightQuietOf(s) { return (s && s.night_quiet) || window._nightQuiet || null; }
 function openSettingsCard(card) {
   show("settings");
   toggleSettingsCard(card, true);
@@ -188,7 +192,7 @@ function attachChartHover(c) {
       chartHover[c.id] = {ts: best};
       drawChart(c.id, g.seriesList);
       let html = `<div class="ct-t">${g.fmtT(best)}</div>`;
-      for (const s of g.seriesList) { const p = nearestPoint(s.points, best); if (p) html += `<div class="ct-r"><span class="ct-dot" style="background:${s.color}"></span>${s.label}&nbsp;<b>${fmtKw(p[s.key])}</b></div>`; }
+      for (const s of g.seriesList) { const p = nearestPoint(s.points, best); if (p) html += `<div class="ct-r"><span class="ct-dot" style="background:${s.color}"></span>${s.label}&nbsp;<b>${fmtKw(p[s.key])}</b>${p.backfill ? " (hourly avg)" : ""}</div>`; }
       showChartTip(html, pt.clientX, pt.clientY);
     } else if (g.type === "bars") {
       const n = g.groups.length, plotW = g.W - g.L - g.R;
@@ -217,16 +221,16 @@ function drawChart(canvasId, seriesList) {
   const border = css.getPropertyValue("--border").trim() || "#ccc";
   ctx.clearRect(0, 0, c.width, c.height);
   ctx.font = "11px system-ui, sans-serif";
-  const pts = seriesList.flatMap(s => s.points);
-  if (pts.length < 2) { ctx.fillStyle = muted; ctx.fillText("Not enough data yet — history builds as the collector polls.", 12, 24); chartGeom[canvasId] = null; return; }
+  const pts = seriesList.flatMap(s => s.points).filter(p => p && isFinite(p.ts));
+  if (!pts.length) { ctx.fillStyle = muted; ctx.fillText("Not enough data yet — history builds as the collector polls.", 12, 24); chartGeom[canvasId] = null; return; }
   const t0 = Math.min(...pts.map(p => p.ts)), t1 = Math.max(...pts.map(p => p.ts));
   let rawMax = 0;
-  for (const s of seriesList) for (const p of s.points) rawMax = Math.max(rawMax, p[s.key] || 0);
+  for (const s of seriesList) for (const p of s.points) { const v = p[s.key]; if (isFinite(v)) rawMax = Math.max(rawMax, v); }
   const steps = [0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 50, 100];
   let maxV = steps.find(v => v >= rawMax) || Math.ceil(rawMax / 100) * 100;
   if (maxV <= 0) maxV = 1;
   const L = 46, R = 10, T = 18, ticks = 4;
-  const B = groups.some(g => g.sublabel) ? 38 : 24;
+  const B = 24;  // line charts have no sublabels (that is drawBarChart)
   const X = ts => L + (ts - t0) / Math.max(1, t1 - t0) * (c.width - L - R);
   const Y = v => c.height - B - v / maxV * (c.height - T - B);
   // y axis: gridlines + tick labels
@@ -257,10 +261,14 @@ function drawChart(canvasId, seriesList) {
   let lx = L + 4;
   for (const s of seriesList) {
     ctx.strokeStyle = s.color; ctx.lineWidth = 1.6; ctx.beginPath();
-    let pen = false;
-    s.points.forEach(p => { const v = p[s.key]; if (v === null || v === undefined) { pen = false; return; }
-      const x = X(p.ts), y = Y(Math.max(0, v)); pen ? ctx.lineTo(x, y) : ctx.moveTo(x, y); pen = true; });
+    let pen = false, prevTs = null, drawn = 0, lastXY = null;
+    s.points.forEach(p => { const v = p[s.key];
+      if (!isFinite(v) || !isFinite(p.ts)) { pen = false; prevTs = null; return; }
+      if (prevTs !== null && p.ts - prevTs > 7200) pen = false;  // gap, not a slope
+      const x = X(p.ts), y = Y(Math.max(0, v)); pen ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+      pen = true; prevTs = p.ts; drawn++; lastXY = [x, y]; });
     ctx.stroke(); ctx.lineWidth = 1;
+    if (drawn === 1 && lastXY) { ctx.beginPath(); ctx.arc(lastXY[0], lastXY[1], 3, 0, Math.PI * 2); ctx.fillStyle = s.color; ctx.fill(); }
     ctx.fillStyle = s.color; ctx.fillText("— " + s.label, lx, 12);
     lx += ctx.measureText("— " + s.label).width + 18;
   }
@@ -416,7 +424,8 @@ function capPct(kw, capKw) {
   return Math.max(0, Math.min(100, kw / capKw * 100));
 }
 function paintMeterRow(prefix, model, capKw) {
-  const gridKw = model ? Math.max(model.gridIn, model.gridOut) : null;
+  const gridKw = model && model.gridIn !== null && model.gridIn !== undefined
+    ? Math.max(model.gridIn, model.gridOut) : null;
   const cells = [["Solar", model ? model.solar : null],
                  ["Home", model ? model.home : null],
                  ["Grid", gridKw]];
@@ -438,21 +447,27 @@ function renderInstrumentTable(s) {
   // the gateway is down and solar comes via Sense fallback, the row
   // shows last-known PVS6 values (or blanks), never Sense numbers.
   const fallback = !!(L && L.pv_source === "sense");
-  const pvsSolar = !L ? null
+  const nq = nightQuietOf(s);
+  const resting = !!(nq && nq.quiet);
+  const pvsSolar = resting ? 0 : !L ? null
     : fallback ? (L.pvs_pv_kw !== undefined && L.pvs_pv_kw !== null ? L.pvs_pv_kw : null)
     : L.pv_kw;
-  const pvsHome = L ? (L.pvs_home_kw !== undefined && L.pvs_home_kw !== null ? L.pvs_home_kw
+  const pvsHome = resting ? null : L ? (L.pvs_home_kw !== undefined && L.pvs_home_kw !== null ? L.pvs_home_kw
     : L.home_source !== "sense" ? L.home_kw : null) : null;
-  const pvsGrid = L ? (L.pvs_grid_kw !== undefined && L.pvs_grid_kw !== null ? L.pvs_grid_kw
+  const pvsGrid = resting ? null : L ? (L.pvs_grid_kw !== undefined && L.pvs_grid_kw !== null ? L.pvs_grid_kw
     : L.home_source !== "sense" && !fallback ? L.grid_kw : null) : null;
-  const pvsModel = meterModel(pvsSolar, pvsHome, pvsGrid);
+  const pvsModel = resting
+    ? {solar: 0, home: null, gridIn: null, gridOut: null, gap: 0, dir: "balanced"}
+    : meterModel(pvsSolar, pvsHome, pvsGrid);
   const pvsLive = !!(s && s.connected) && !fallback;
   pvsRow.classList.toggle("stale", !pvsLive);
   const pvsTitle = $("pvsRowTitle"), pvsMeta = $("pvsRowMeta");
-  if (pvsTitle) pvsTitle.textContent = !L ? "PVS6"
+  if (pvsTitle) pvsTitle.textContent = resting ? "PVS6 · RESTING"
+    : !L ? "PVS6"
     : fallback ? "PVS6 · OFFLINE"
     : L.pv_source === "pvs_ws" ? "PVS6 · LIVE" : "PVS6";
-  if (pvsMeta) pvsMeta.textContent = !L ? "waiting for data"
+  if (pvsMeta) pvsMeta.textContent = resting ? `resting until sunrise ${fmtClockTs(nq.resume_ts)} · panels last known`
+    : !L ? "waiting for data"
     : fallback ? "last known · solar via Sense fallback"
     : pvsLive ? (L.pv_source === "pvs_ws" ? "live stream" : "gentle polling")
     : "last known";
@@ -488,16 +503,17 @@ function renderInstrumentTable(s) {
   if (senseEnabled) paintMeterRow("sense", senseModel, capKw);
   if (note) {
     const bits = [];
-    if (pvsModel && pvsModel.gap > TABLE_GAP_MIN_KW)
+    if (resting) bits.push(`Gateway resting until sunrise (${fmtClockTs(nq.resume_ts)}) — no polling or streaming overnight; Sense keeps home and grid live.`);
+    if (!resting && pvsModel && pvsModel.gap > TABLE_GAP_MIN_KW)
       bits.push(`PVS6 meters leave ${fmtKw(pvsModel.gap)} ${pvsModel.gapKind === "unmetered load" ? "of load unmetered" : "of supply unaccounted"} — its home metering under-reads.`);
-    if (pvsModel && senseModel && senseFresh) {
+    if (!resting && pvsModel && senseModel && senseFresh) {
       const dSolar = Math.abs(pvsModel.solar - senseModel.solar);
       bits.push(dSolar <= 0.05
         ? `Solar agrees between meters (${fmtKw(pvsModel.solar)} vs ${fmtKw(senseModel.solar)}); home reads ${fmtKw(pvsModel.home)} on PVS6 vs ${fmtKw(senseModel.home)} on Sense.`
         : `Solar: PVS6 ${fmtKw(pvsModel.solar)} vs Sense ${fmtKw(senseModel.solar)}; home: ${fmtKw(pvsModel.home)} vs ${fmtKw(senseModel.home)}.`);
     } else if (senseEnabled && !senseFresh) {
       bits.push(sn.ts ? `Sense last reported ${ago(sn.ts)} — its row is not live.` : "Sense is enabled but has not reported yet.");
-    } else if (pvsModel && pvsModel.gap <= TABLE_GAP_MIN_KW) {
+    } else if (!resting && pvsModel && pvsModel.gap <= TABLE_GAP_MIN_KW) {
       bits.push(pvsModel.dir === "out" ? `Solar is covering your home and exporting ${fmtKw(pvsModel.gridOut)} to the grid.`
         : pvsModel.dir === "in" ? `The grid is supplying ${fmtKw(pvsModel.gridIn)} right now.`
         : "Solar and grid are in balance right now.");
@@ -532,6 +548,7 @@ function renderCapacityBar(L) {
 }
 async function applyStatus(s) {
   window._lastStatus = s;
+  if (s.night_quiet) window._nightQuiet = s.night_quiet;
   SYS_CAP_KW = (s.system && s.system.capacity_kw) || 0;
   PANEL_W = (s.system && s.system.panel_w) || 0;
   SYS_EXPECTED = (s.system && s.system.expected_panels) || 0;
@@ -544,7 +561,11 @@ async function applyStatus(s) {
     if (s.host) $("setupHost").value = s.host;
   } else {
     $("setupCard").classList.add("hidden");
-    setHeaderStatus(pill, s.connected ? "on" : "warn",
+    const nq = nightQuietOf(s);
+    if (nq && nq.quiet) setHeaderStatus(pill, "rest",
+      `Gateway resting until sunrise (${fmtClockTs(nq.resume_ts)})`,
+      `Gateway resting until sunrise — no polling or streaming overnight; Sense stays live. Sunset ${fmtClockTs(nq.sunset_ts)} · sunrise ${fmtClockTs(nq.sunrise_ts)}${nq.zip ? " for ZIP " + nq.zip : ""}.`);
+    else setHeaderStatus(pill, s.connected ? "on" : "warn",
       s.connected ? "Gateway: online" : "Gateway: offline");
   }
   const sp = $("sensePill");
@@ -585,14 +606,17 @@ async function applyStatus(s) {
   }
   const pn = $("pollNote");
   if (pn) pn.textContent = "PVS6 polling stays gentle even while this dashboard is open: livedata at most every 15 minutes, device list hourly — that 15-minute cap wins over a faster interval here; a slower one still applies. Sense still streams live.";
-  updateSettingsChips({gateway: s.connected, sense: s.sense, forecast: s.forecast_set});
+  updateSettingsChips({gateway: s.connected, sense: s.sense, forecast: s.forecast_set, nightQuiet: nightQuietOf(s)});
   renderInstrumentTable(s);
   if (!L) return;
   // overview (each value is displayed once per view — see the fusion panel, header, and today strip)
   $("hdPv").textContent = fmtKw(L.pv_kw);
   $("hdHome").textContent = fmtKw(L.home_kw);
   $("heroPv").textContent = fmtKw(L.pv_kw);
-  $("heroSub").textContent = s.connected
+  const nqHero = nightQuietOf(s);
+  $("heroSub").textContent = (nqHero && nqHero.quiet)
+    ? `Gateway resting until sunrise (${fmtClockTs(nqHero.resume_ts)}) — solar is ~0 overnight and Sense keeps home and grid live.`
+    : s.connected
     ? (L.grid_dir === "exporting" ? "Your home is running on sunlight — and sending the extra to the grid." : L.grid_dir === "importing" ? "Solar is helping, and the grid is covering the rest." : "Solar and grid are in balance right now.")
     : (L.pv_source === "sense"
       ? (L.home_source === "sense" ? "Gateway is not answering — solar and home readings are from Sense; panel data is last known." : "Gateway is not answering — solar reading is from Sense; panel data is last known.")
@@ -603,16 +627,21 @@ async function applyStatus(s) {
   const topPanel = (L.panels || []).slice().sort((a, b) => b.power_w - a.power_w)[0];
   $("ovPanels").textContent = `${producing.length} of ${(L.panels || []).length} producing`;
   $("ovPanelsSub").textContent = L.pv_source === "sense" ? "panel data last known from PVS6" : topPanel && topPanel.power_w > 5 ? `top right now: Panel ${(L.panels.indexOf(topPanel) + 1)} · ${topPanel.power_w} W` : "panels wake with the sun";
-  $("ovGwCard").textContent = s.connected ? "Online" : "Offline";
-  $("ovGwSub").textContent = `updated ${ago(s.last_success)} · ${s.last_latency_ms ?? "—"} ms · ${s.poll_count} polls`;
+  const nqCard = nightQuietOf(s);
+  $("ovGwCard").textContent = (nqCard && nqCard.quiet) ? "Resting" : s.connected ? "Online" : "Offline";
+  $("ovGwSub").textContent = (nqCard && nqCard.quiet)
+    ? `until sunrise ${fmtClockTs(nqCard.resume_ts)} · sunset ${fmtClockTs(nqCard.sunset_ts)}`
+    : `updated ${ago(s.last_success)} · ${s.last_latency_ms ?? "—"} ms · ${s.poll_count} polls`;
   // live view
   $("lvPv").textContent = fmtKw(L.pv_kw); $("lvPvLife").textContent = (L.pv_source === "sense" ? "via Sense fallback · " : L.pv_source === "pvs_ws" ? "via PVS6 live stream · " : "via PVS6 · ") + fmtKwh(L.pv_lifetime_kwh) + " lifetime";
   $("lvHome").textContent = fmtKw(L.home_kw);
   $("lvHomeLife").textContent = fmtKwh(L.home_lifetime_kwh) + " lifetime · " +
     (L.home_source === "sense" ? `via Sense (PVS6 reads ${fmtKw(L.pvs_home_kw)})` : "via PVS6");
   $("lvGrid").textContent = fmtKw(L.grid_kw); $("lvGridLife").textContent = fmtKwh(L.net_lifetime_kwh) + " lifetime net";
-  $("lvGw").textContent = s.connected ? "Online" : "Offline";
-  $("lvGwSub").textContent = `last update ${ago(s.last_success)} · ${s.last_latency_ms ?? "—"} ms · ${s.poll_count} polls`;
+  $("lvGw").textContent = (nqCard && nqCard.quiet) ? "Resting" : s.connected ? "Online" : "Offline";
+  $("lvGwSub").textContent = (nqCard && nqCard.quiet)
+    ? `resting until sunrise ${fmtClockTs(nqCard.resume_ts)}`
+    : `last update ${ago(s.last_success)} · ${s.last_latency_ms ?? "—"} ms · ${s.poll_count} polls`;
   $("lvPanelCount").textContent = L.panels.length;
   const pDenom = PANEL_W > 0 ? PANEL_W : Math.max(100, ...L.panels.map(p => p.power_w || 0));
   $("lvPanels").innerHTML = L.panels.map((p, i) =>
@@ -1309,7 +1338,8 @@ let cardSnapshots = {};
 function cardBody(card) {
   const b = collectSettingsBody();
   if (card === "pvs") return {host: b.host, serial: b.serial, poll_seconds: b.poll_seconds,
-    expected_panels: b.expected_panels, pvs_connection_mode: b.pvs_connection_mode, system: b.system};
+    expected_panels: b.expected_panels, pvs_connection_mode: b.pvs_connection_mode,
+    pvs_night_quiet: b.pvs_night_quiet, system: b.system};
   if (card === "sense") return {sense: {enabled: b.sense.enabled, email: b.sense.email,
     password: b.sense.password, mode: b.sense.mode, source: b.sense.source}};
   if (card === "backfill") return {backfill: b.backfill};
@@ -1357,7 +1387,9 @@ function updateCardSummaries() {
   set("sum-pvs", [host || "No gateway IP set",
     Number($("sExpected") && $("sExpected").value) ? $("sExpected").value + " panels" : "panels auto",
     cap ? cap.toFixed(2).replace(/0+$/, "").replace(/\.$/, "") + " kW system" : null,
-    pvsModeValue() === "websocket" ? "live stream" : "checks every 15 minutes"].filter(Boolean).join(" · "));
+    pvsModeValue() === "websocket" ? "live stream · 60s fast reconnect" : "checks every 15 minutes",
+    nightSummaryText()].filter(Boolean).join(" · "));
+  updateNightSunNote();
   const senseOn = $("nEnabled") && $("nEnabled").checked;
   set("sum-sense", !senseOn ? "Off — home usage comes from the gateway"
     : [($("nEmail") && $("nEmail").value) || "no email saved",
@@ -1380,10 +1412,34 @@ function updateCardSummaries() {
   const pref = $("pill-preferences");
   if (pref) { pref.textContent = "Alerts: " + delivery; pref.className = "pill off"; }
 }
+function nightSummaryText() {
+  const nq = window._nightQuiet;
+  const on = $("sNightQuiet") ? $("sNightQuiet").checked : true;
+  if (!on) return "night rest off";
+  if (!nq) return "rests sunset→sunrise";
+  if (nq.source === "zip") return `sunset ${fmtClockTs(nq.sunset_ts)} · sunrise ${fmtClockTs(nq.sunrise_ts)} (ZIP ${nq.zip})${nq.quiet ? " · resting now" : ""}`;
+  return "night rest 6:00 PM–7:00 AM (add forecast ZIP for sunset/sunrise)";
+}
+function updateNightSunNote() {
+  const el = $("nqSunTimes"); if (!el) return;
+  const nq = window._nightQuiet;
+  const on = $("sNightQuiet") ? $("sNightQuiet").checked : true;
+  if (!on) { el.textContent = "Night rest is off — the gateway is contacted around the clock."; return; }
+  if (nq && nq.source === "zip") el.textContent =
+    `For ZIP ${nq.zip}${nq.place ? " (" + nq.place + ")" : ""}: sunset ${fmtClockTs(nq.sunset_ts)}, sunrise ${fmtClockTs(nq.sunrise_ts)}. ` +
+    `The gateway rests ${fmtClockTs(nq.quiet_start_ts)}–${fmtClockTs(nq.resume_ts)} (30 minutes after sunset until 30 minutes before sunrise): ` +
+    "no polling, streaming, or device-list fetches; Sense keeps home and grid live, and Save & test connection still works on demand.";
+  else el.textContent =
+    "No forecast ZIP coordinates yet, so night rest uses a fixed 6:00 PM–7:00 AM local window. " +
+    "Add your ZIP in the Solar forecast card and sunset/sunrise will be computed for that ZIP. " +
+    "While resting there is no polling or streaming; Sense keeps home and grid live.";
+}
 function updateSettingsChips(part) {
   Object.assign(chipState, part || {});
   const set = (id, text, cls) => { const el = $(id); if (el) { el.textContent = text; el.className = "pill " + cls; } };
-  if (chipState.gateway !== undefined)
+  if (chipState.nightQuiet && chipState.nightQuiet.quiet)
+    set("pill-pvs", `Resting until sunrise ${fmtClockTs(chipState.nightQuiet.resume_ts)}`, "off");
+  else if (chipState.gateway !== undefined)
     set("pill-pvs", chipState.gateway
       ? "Connected · " + (pvsModeValue() === "websocket" ? "live stream" : "gentle polling")
       : "Offline", chipState.gateway ? "on" : "warn");
@@ -1420,7 +1476,7 @@ async function saveCardInternal(card) {
   const msg = document.querySelector(`[data-save-msg="${card}"]`);
   const d = await postJSON("/api/config", cardBody(card));
   if (msg) msg.textContent = d.ok
-    ? (card === "pvs" ? (d.connected ? "Saved & connected." : "Saved. Gateway not answering yet: " + (d.last_error || "")) : "Saved.")
+    ? (card === "pvs" ? (d.connected ? "Saved & connected." : (window._nightQuiet && window._nightQuiet.quiet) ? "Saved. Gateway resting until sunrise." : "Saved. Gateway not answering yet: " + (d.last_error || "")) : "Saved.")
     : "Save failed";
   if (d.ok) {
     cardSnapshots[card] = cardState(card);
@@ -1451,6 +1507,7 @@ async function loadSettings() {
   const c = await getJSON("/api/config");
   $("sHost").value = c.host || ""; $("sPoll").value = c.poll_seconds; $("sExpected").value = c.expected_panels;
   document.querySelectorAll('input[name="sPvsMode"]').forEach(r => { r.checked = r.value === (c.pvs_connection_mode || "poll"); });
+  $("sNightQuiet").checked = c.pvs_night_quiet !== false;
   const sys = c.system || {};
   $("sCapacityKw").value = sys.capacity_kw || ""; $("sPanelW").value = sys.panel_w || "";
   $("sRetention").value = c.retention_days;
@@ -1502,6 +1559,7 @@ function collectSettingsBody() {
     host: $("sHost").value, serial: $("sSerial").value,
     poll_seconds: Number($("sPoll").value), expected_panels: Number($("sExpected").value),
     pvs_connection_mode: pvsModeValue(),
+    pvs_night_quiet: $("sNightQuiet").checked,
     system: {capacity_kw: Number($("sCapacityKw").value) || 0, panel_w: Number($("sPanelW").value) || 0},
     retention_days: Number($("sRetention").value),
     webhook_url: webhookOn ? $("wUrl").value : "", ha_webhook_url: webhookOn ? $("wHa").value : "",
@@ -1580,11 +1638,12 @@ SECTION_HELP["Connection"] = {
     ["Gateway IP address", "The gateway's address on your home network — the dashboard talks to it directly on your LAN. Find it in your router's connected-devices list.", "192.168.1.50"],
     ["Gateway serial", "The serial number on the gateway's label. It is only used to log in to your own gateway (the login password is its last 5 characters) and stays in a local file on this computer. Leave blank to keep the saved one.", "the code on the PVS6 sticker"],
     ["Check every 15 minutes (gentle polling)", "Asks the gateway for live data every 15 minutes and the full device list hourly, with 15/30/60-minute backoff after failures. Gentlest on the gateway; PVS6 values update in steps between checks (Sense still streams live). Choose this if the gateway has been going offline.", ""],
-    ["Live stream (WebSocket)", "The gateway pushes solar/home/grid about every second — no live-data polling, only the hourly device list still touches it. Trade-off: on some gateways the stream goes stale after several minutes; the dashboard detects that (no message for 90 seconds), shows Sense solar meanwhile if Sense is set up, and reconnects after 15/30/60 minutes rather than hammering the gateway. A stale stream is a gateway quirk, not lost data — history backfill fills the gap.", ""],
+    ["Live stream (WebSocket)", "The gateway pushes solar/home/grid about every second — no live-data polling, only the hourly device list still touches it. Trade-off: on some gateways the stream goes stale after several minutes. Fast-reconnect experiment: the dashboard detects that (no message for 45 seconds), shows Sense solar meanwhile if Sense is set up, and reconnects after 60 seconds — at most 12 fast reconnects per hour, then it falls back to a 15-minute retry. If connecting itself fails, it backs off 15/30/60 minutes and leaves the gateway alone. Each cycle is logged (connected time, frames, gap) so you can judge whether the experiment works; if the gateway wedges for longer, switch back to gentle polling. A stale stream is not lost data — history backfill fills the gap.", ""],
     ["Background poll interval (seconds)", "Minimum spacing between PVS6 polls in polling mode. Gentle polling caps livedata at every 15 minutes and the full device list at hourly, even with a dashboard open; a slower value here still wins.", "900"],
     ["Save & test connection", "Button: saves this card first, then tries the gateway right away and reports back — use it after changing the IP address. Each Settings card saves on its own; the ● unsaved badge means that card has edits not yet saved.", ""],
     ["Grid in / grid out", "Grid in means your home is pulling power from the utility; grid out means excess solar is being exported. The PVS6 reports net power positive when importing — the dashboard converts that sign, so solar + grid in = home usage.", ""],
-    ["Header icons", "The Gateway and Sense icons at the top right show connection status (dot = connected, slash = offline). Click one to jump here with its card open.", ""]
+    ["Header icons", "The Gateway and Sense icons at the top right show connection status (dot = connected, slash = offline, grey = resting overnight). Click one to jump here with its card open.", ""],
+    ["Rest gateway at night (sunset to sunrise)", "If you're facing gateway issues, use this setting to prevent polling during night time (sunset to sunrise, based on your ZIP code). This doesn't impact Sense. On by default. Sunset and sunrise are computed for your forecast ZIP code (Solar forecast card) — the card summary shows tonight's times so you can check them. The gateway rests from 30 minutes after sunset until 30 minutes before sunrise: no polling, no live stream, no device-list fetches, and no gateway-offline alerts. Sense keeps home and grid live overnight, solar reads ~0, and contact resumes before sunrise with a backfill run. Save & test connection still works on demand while resting. Without a forecast ZIP, a fixed 6:00 PM–7:00 AM window is used instead. Turn this off to contact the gateway around the clock.", "checked"]
   ]
 };
 SECTION_HELP["Solar & rates"] = {
